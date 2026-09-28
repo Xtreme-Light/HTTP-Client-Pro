@@ -340,7 +340,12 @@ function onGlobalKeydown(e: KeyboardEvent) {
   if (matches('runRequest')) { e.preventDefault(); void run(); return; }
   if (!inEditor && !inNativeEditable && matches('find')) {
     e.preventDefault();
-    dispatchEditorCommand('find');
+    // 焦点在响应面板（Console / Request 页签）→ 打开面板内查找；否则查找编辑器
+    if (e.target instanceof HTMLElement && e.target.closest('.response-pane')) {
+      window.dispatchEvent(new CustomEvent('shortcut:response-find'));
+    } else {
+      dispatchEditorCommand('find');
+    }
     return;
   }
   // 文件

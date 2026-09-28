@@ -3,7 +3,7 @@ import { onMounted, onUnmounted, ref, watch } from 'vue';
 import { EditorView, keymap, lineNumbers } from '@codemirror/view';
 import { Annotation, Compartment, EditorState, Prec } from '@codemirror/state';
 import { defaultKeymap, history, historyKeymap, redo, undo } from '@codemirror/commands';
-import { openSearchPanel, searchKeymap } from '@codemirror/search';
+import { openSearchPanel, search, searchKeymap } from '@codemirror/search';
 import { useRequestStore } from '../stores/request';
 import { useEnvironmentStore } from '../stores/environment';
 import { useWorkspaceStore } from '../stores/workspace';
@@ -52,8 +52,27 @@ function buildReadOnlyExt(ro: boolean) {
   return [EditorState.readOnly.of(ro), EditorView.editable.of(!ro)];
 }
 
-/** 外部同步事务标记（标签页切换 / history replay / 表单编辑）—
- *  不进入撤销栈，也不触发 dirty 标记 */
+// 查找面板文案中文化（@codemirror/search 的 SearchPanel 通过 state.phrase 取词）
+const SEARCH_PHRASES: Record<string, string> = {
+  Find: '查找',
+  Replace: '替换',
+  next: '下一个',
+  previous: '上一个',
+  all: '全部',
+  'match case': '区分大小写',
+  regexp: '正则表达式',
+  'by word': '全字匹配',
+  replace: '替换',
+  'replace all': '全部替换',
+  close: '关闭',
+  'current match': '当前匹配',
+  'on line': '第',
+  'Go to line': '跳转到行',
+  go: '跳转',
+};
+
+// 外部同步事务标记（标签页切换 / history replay / 表单编辑）—
+//  *  不进入撤销栈，也不触发 dirty 标记 */
 const externalSync = Annotation.define<boolean>();
 
 // 防抖更新 store
@@ -261,6 +280,9 @@ onMounted(() => {
     readOnlyCompartment.of(buildReadOnlyExt(isExampleActive())),
     lineWrapCompartment.of(buildLineWrapExt(settings.editorLineWrap)),
     keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap]),
+    // 查找面板显示在编辑器顶部（默认在底部）；面板配色见 editor-theme.ts
+    search({ top: true }),
+    EditorState.phrases.of(SEARCH_PHRASES),
     keymapCompartment.of(buildAppKeymap()),
     EditorView.updateListener.of((update) => {
       // 外部同步事务标记：仅同步文档，不触发 dirty / store 回写

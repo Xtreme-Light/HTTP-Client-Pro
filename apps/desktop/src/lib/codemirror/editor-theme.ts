@@ -166,6 +166,41 @@ export function buildEditorTheme(scheme: EditorScheme): Extension {
       fontWeight: 'bold',
       lineHeight: '1',
     },
+    // ---- 查找面板（@codemirror/search）— 跟随编辑器配色，避免深色主题下出现白色控件 ----
+    '.cm-panel.cm-search': {
+      backgroundColor: scheme.gutterBg,
+      color: scheme.foreground,
+      borderBottom: `1px solid ${scheme.gutterBorder}`,
+      fontSize: fs(13),
+    },
+    '.cm-panel.cm-search .cm-textfield': {
+      backgroundColor: scheme.background,
+      color: scheme.foreground,
+      caretColor: scheme.caret,
+      border: `1px solid ${scheme.gutterBorder}`,
+      borderRadius: '3px',
+      padding: '1px 6px',
+    },
+    '.cm-panel.cm-search .cm-button': {
+      backgroundColor: 'transparent',
+      color: scheme.foreground,
+      border: `1px solid ${scheme.gutterBorder}`,
+      borderRadius: '3px',
+      cursor: 'pointer',
+    },
+    '.cm-panel.cm-search .cm-button:hover': {
+      backgroundColor: scheme.accentSoft,
+    },
+    '.cm-panel.cm-search label': { color: scheme.foreground },
+    '.cm-panel.cm-search input[type=checkbox]': { accentColor: scheme.accent },
+    // 关闭按钮 — 显式给前景色（默认继承 body 的黑色，深色主题下不可见）
+    '.cm-panel.cm-search [name=close]': {
+      color: scheme.foreground,
+      fontSize: '16px',
+      lineHeight: 1,
+      opacity: 0.7,
+    },
+    '.cm-panel.cm-search [name=close]:hover': { opacity: 1 },
     // ---- 自动补全下拉框（见 lib/codemirror/completions.ts）----
     '.cm-tooltip.cm-tooltip-autocomplete': {
       backgroundColor: scheme.gutterBg,
