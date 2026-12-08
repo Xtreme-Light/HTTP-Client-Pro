@@ -8,17 +8,23 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 import { useRequestStore } from '../stores/request';
 import { useRequestsStore } from '../stores/requests';
-import type { BackendAdapter } from '../types/http';
+import { useEnvironmentStore } from '../stores/environment';
+import { useWorkspaceStore } from '../stores/workspace';
+import { getRunStatus, setActiveRunDoc } from '../lib/codemirror/run-status';
+import type { BackendAdapter, DispatchResponse, ExecuteOptions } from '../types/http';
 import { setBackendAdapter, setSourceFlusher, useRunCurrent } from './useRunCurrent';
 
 /** execute 收到的请求源码，按调用顺序 */
 const executed: string[] = [];
+/** execute 收到的选项，按调用顺序 */
+const executedOpts: (ExecuteOptions | undefined)[] = [];
 
 function stubAdapter(): BackendAdapter {
   return {
     health: async () => true,
-    async execute(source) {
+    async execute(source, opts) {
       executed.push(source);
+      executedOpts.push(opts);
       return { status: 200, headers: {}, body: 'ok', elapsed_ms: 1, url: 'http://a' };
     },
     async *executeStream() {
@@ -31,8 +37,52 @@ beforeEach(() => {
   setActivePinia(createPinia());
   localStorage.clear();
   executed.length = 0;
+  executedOpts.length = 0;
   setBackendAdapter(stubAdapter());
   setSourceFlusher(null);
+});
+
+describe('run — 把请求原样、连同当前环境变量交给后端', () => {
+  // 回归：以前发给后端的是重新序列化的文本，请求上方的指令全部丢失
+  it('sends the block as written, including the directives above the request line', async () => {
+    const requestStore = useRequestStore();
+    requestStore.setSource('### raw\n# @no-redirect\n# @timeout 1500\nGET http://a/1\n');
+
+    const { run } = useRunCurrent();
+    await run(0);
+
+    expect(executed[0]).toContain('# @no-redirect');
+    expect(executed[0]).toContain('# @timeout 1500');
+  });
+
+  // 回归：此前变量根本不传，后端用空环境，{{var}} 原样发给服务器
+  it('passes the variables of the selected environment with every run', async () => {
+    const requestStore = useRequestStore();
+    requestStore.setSource('GET http://a/?k={{token}}\n');
+    const envStore = useEnvironmentStore();
+    envStore.setVar('token', 's3cret');
+
+    const { run } = useRunCurrent();
+    await run(0);
+
+    expect(executedOpts).toHaveLength(1);
+    expect(executedOpts[0]?.variables).toEqual({ token: 's3cret' });
+  });
+
+  it('takes a snapshot, so later edits do not change an in-flight request', async () => {
+    const requestStore = useRequestStore();
+    requestStore.setSource('GET http://a/\n');
+    const envStore = useEnvironmentStore();
+    envStore.setVar('token', 'before');
+    const { run } = useRunCurrent();
+    await run(0);
+    const snapshot = executedOpts[0]?.variables;
+
+    envStore.setVar('token', 'after');
+
+    expect(snapshot).toEqual({ token: 'before' });
+    expect(executedOpts[0]?.variables).toEqual({ token: 'before' });
+  });
 });
 
 describe('run — 执行前冲刷编辑器内容', () => {
@@ -93,3 +143,69 @@ describe('rerun — 二次执行前冲刷编辑器内容', () => {
     expect(executed[1]).toContain('http://a/2');
   });
 });
+
+describe('run — 执行状态徽标按标签页隔离', () => {
+  // 回归：以前徽标只按裸行号记，A 里执行的请求在切到 B 之后才返回，
+  // 「完成」徽标会画到 B 的同一行上
+  it('a result that arrives after switching tabs is recorded for its own document', async () => {
+    const workspaceStore = useWorkspaceStore();
+    const requestStore = useRequestStore();
+    await workspaceStore.openFile('/ws/a.http', 'a.http', '### a\nGET http://a/1\n');
+    setActiveRunDoc('/ws/a.http');
+
+    let release!: (res: DispatchResponse) => void;
+    setBackendAdapter({
+      health: async () => true,
+      execute: () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+      async *executeStream() {
+        /* 测试不走流式接口 */
+      },
+    });
+
+    const { run } = useRunCurrent();
+    const pending = run(0);
+    expect(getRunStatus(2)).toBe('running');
+
+    // 请求还没返回就切到另一个标签页
+    await workspaceStore.openFile('/ws/b.http', 'b.http', '### b\nGET http://b/1\n');
+    setActiveRunDoc('/ws/b.http');
+    expect(getRunStatus(2)).toBeUndefined();
+
+    release({ status: 200, headers: {}, body: 'ok', elapsed_ms: 1, url: 'http://a/1' });
+    await pending;
+
+    // B 的同一行没有徽标；切回 A 能看到「完成」
+    expect(getRunStatus(2)).toBeUndefined();
+    setActiveRunDoc('/ws/a.http');
+    expect(getRunStatus(2)).toBe('done');
+  });
+});
+
+describe('run — 把当前文件所在目录交给后端', () => {
+  // 回归：以前不传，`< file` / `> file.js` / `>>` / `<>` 只能相对后端进程的 CWD 解析
+  it('passes the directory of the current file as baseDir', async () => {
+    const workspaceStore = useWorkspaceStore();
+    await workspaceStore.openFile('/ws/api/a.http', 'a.http', 'GET http://a/1\n');
+    const requestStore = useRequestStore();
+    requestStore.setSource('GET http://a/1\n');
+
+    await useRunCurrent().run(0);
+
+    expect(executedOpts[0]?.baseDir).toBe('/ws/api');
+  });
+
+  it('omits baseDir for an untitled tab', async () => {
+    const workspaceStore = useWorkspaceStore();
+    await workspaceStore.openFile('untitled-1', 'Untitled.http', 'GET http://a/1\n');
+    const requestStore = useRequestStore();
+    requestStore.setSource('GET http://a/1\n');
+
+    await useRunCurrent().run(0);
+
+    expect(executedOpts[0]?.baseDir).toBeUndefined();
+  });
+});
+

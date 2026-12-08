@@ -184,6 +184,12 @@ impl Environment {
         None
     }
 
+    /// Look up a variable in one layer only, without touching the others and
+    /// without resolving built-ins (`client.variables.file.get(name)`).
+    pub fn get_layer_value(&self, layer: Layer, name: &str) -> Option<VarValue> {
+        self.layer(layer).get(name).cloned()
+    }
+
     /// String view of a variable (backward-compatible accessor). Dynamic
     /// built-ins are resolved; JSON values are compact-rendered.
     pub fn get(&self, key: &str) -> Option<String> {
@@ -535,6 +541,26 @@ mod tests {
                 "$.clients..id".to_string(),
                 "$random.integer(1,100)".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn env_system_variable_substituted_and_missing_preserved() {
+        // `{{$env.NAME}}` reads the process environment (JetBrains system variables).
+        std::env::set_var("HTTP_CLIENT_PRO_ENV_TEST_VAR", "a b");
+        let env = Environment::new();
+        assert_eq!(
+            substitute("x={{$env.HTTP_CLIENT_PRO_ENV_TEST_VAR}}", &env),
+            "x=a b"
+        );
+        assert_eq!(
+            collect_references("{{$env.HTTP_CLIENT_PRO_ENV_TEST_VAR}}"),
+            vec!["$env.HTTP_CLIENT_PRO_ENV_TEST_VAR".to_string()]
+        );
+        std::env::remove_var("HTTP_CLIENT_PRO_ENV_TEST_VAR");
+        assert_eq!(
+            substitute("x={{$env.HTTP_CLIENT_PRO_ENV_TEST_VAR}}", &env),
+            "x={{$env.HTTP_CLIENT_PRO_ENV_TEST_VAR}}"
         );
     }
 

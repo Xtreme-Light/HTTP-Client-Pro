@@ -47,11 +47,21 @@ pub struct RunRequestParams {
 #[derive(Clone)]
 pub struct HttpMcpServer {
     tier: PermissionTier,
+    /// This server's `client.global` store — a login handler's
+    /// `client.global.set` feeds the requests run afterwards.
+    globals: http_core::run::GlobalStore,
+    /// One dispatcher for every call, so the requests of this server share
+    /// a cookie jar (a login response's `Set-Cookie` reaches the next call).
+    dispatcher: http_core::dispatch::Dispatcher,
 }
 
 impl HttpMcpServer {
     pub fn new(tier: PermissionTier) -> Self {
-        Self { tier }
+        Self {
+            tier,
+            globals: http_core::run::GlobalStore::new(),
+            dispatcher: http_core::dispatch::Dispatcher::new(),
+        }
     }
 }
 
@@ -69,9 +79,9 @@ impl HttpMcpServer {
     }
 
     #[tool(
-        description = "Execute a single HTTP request from a .http file source. The request is selected by name (matching the ### separator comment) or 1-based index. Environment variables for {{var}} substitution can be provided. Returns the response status, headers, body, and elapsed time."
+        description = "Execute a single HTTP request from a .http file source. The request is selected by name (matching the ### separator comment) or 1-based index. Environment variables for {{var}} substitution can be provided. Runs the request's pre-request and response handler scripts and every loop iteration. Returns, for each iteration, the response status, headers, body and elapsed time, followed by the handler's tests, logs and errors. client.global values set by a handler are visible to later run_request calls."
     )]
-    fn run_request(
+    async fn run_request(
         &self,
         Parameters(RunRequestParams {
             source,
@@ -79,41 +89,29 @@ impl HttpMcpServer {
             env,
         }): Parameters<RunRequestParams>,
     ) -> Result<String, rmcp::model::ErrorData> {
-        // We can't easily make this async with the #[tool] macro's sync
-        // signature. rmcp's tool handlers can be async — but the macro
-        // expects a specific shape. For now, block on a runtime.
-        // TODO: switch to async tool handler when rmcp macro supports it.
+        // `#[tool]` accepts `async fn` (the macro boxes the body into a future),
+        // so the request runs on rmcp's own runtime. Spawning a second runtime
+        // here panics: tool handlers are already polled inside a runtime.
         let tier = self.tier;
         let mut env_obj = Environment::new();
         for (k, v) in env {
             env_obj.set(k, v);
         }
-        let rt = tokio::runtime::Runtime::new()
-            .map_err(|e| rmcp::model::ErrorData::internal_error(format!("runtime: {e}"), None))?;
-        let res = rt
-            .block_on(tools::run_request(
-                &source,
-                request.as_deref(),
-                tier,
-                &env_obj,
-                None,
-            ))
-            .map_err(tool_err_to_mcp)?;
+        // The full pipeline: pre-request script, every loop iteration, the
+        // response handler and the `>>` / `<>` outputs — not a bare send.
+        let runs = tools::run_request_with_session(
+            &source,
+            request.as_deref(),
+            tier,
+            &env_obj,
+            None,
+            Some(&self.globals),
+            &self.dispatcher,
+        )
+        .await
+        .map_err(tool_err_to_mcp)?;
         // Format as a human-readable string (MCP text content).
-        let body = String::from_utf8_lossy(&res.body);
-        let header_lines: Vec<String> = res
-            .headers
-            .iter()
-            .map(|(n, v)| format!("{n}: {v}"))
-            .collect();
-        Ok(format!(
-            "Status: {}\nURL: {}\nElapsed: {} ms\nHeaders:\n{}\n\nBody:\n{}",
-            res.status,
-            res.url,
-            res.elapsed.as_millis(),
-            header_lines.join("\n"),
-            body,
-        ))
+        Ok(tools::format_runs(&runs))
     }
 }
 
@@ -134,4 +132,153 @@ pub async fn serve_stdio(tier: PermissionTier) -> anyhow::Result<()> {
 
 fn tool_err_to_mcp(e: ToolError) -> rmcp::model::ErrorData {
     rmcp::model::ErrorData::internal_error(e.to_string(), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get_params(source: String) -> Parameters<RunRequestParams> {
+        Parameters(RunRequestParams {
+            source,
+            request: None,
+            env: Default::default(),
+        })
+    }
+
+    #[test]
+    fn list_requests_tool_returns_text() {
+        let server = HttpMcpServer::new(PermissionTier::ReadOnly);
+        let out = server
+            .list_requests(Parameters(ListRequestsParams {
+                source: "### login\nPOST /auth\n".to_string(),
+            }))
+            .unwrap();
+        assert!(out.contains("\"name\": \"login\""), "{out}");
+    }
+
+    #[tokio::test]
+    async fn run_request_tool_runs_inside_the_server_runtime() {
+        // 回归：工具处理器本身跑在 rmcp 的 tokio 运行时里，旧实现在这里再
+        // `Runtime::new()` + `block_on`，直接 panic（不能在运行时里再启动运行时）。
+        let upstream = httpmock::MockServer::start();
+        let m = upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/api/items");
+            then.status(200).body("[]");
+        });
+        let server = HttpMcpServer::new(PermissionTier::SafeWrite);
+        let out = server
+            .run_request(get_params(format!("GET {}\n", upstream.url("/api/items"))))
+            .await
+            .unwrap();
+        assert!(out.contains("Status: 200"), "{out}");
+        m.assert_hits(1);
+    }
+
+    fn params(
+        source: String,
+        env: std::collections::BTreeMap<String, String>,
+    ) -> Parameters<RunRequestParams> {
+        Parameters(RunRequestParams {
+            source,
+            request: None,
+            env,
+        })
+    }
+
+    #[tokio::test]
+    async fn run_request_tool_reports_handler_tests_logs_and_errors() {
+        // 回归：以前这里只调 Dispatcher::send，响应处理脚本根本不执行
+        let upstream = httpmock::MockServer::start();
+        upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/api/items");
+            then.status(200)
+                .header("Content-Type", "application/json")
+                .body("{\"ok\":true}");
+        });
+        let server = HttpMcpServer::new(PermissionTier::SafeWrite);
+        let out = server
+            .run_request(params(
+                format!(
+                    "GET {}\n\n> {{%\n  client.test(\"is ok\", function() {{ client.assert(response.body.ok === true) }});\n  client.test(\"always fails\", function() {{ client.assert(false, \"boom\") }});\n  client.log(\"hi from handler\");\n%}}\n",
+                    upstream.url("/api/items")
+                ),
+                Default::default(),
+            ))
+            .await
+            .unwrap();
+
+        assert!(out.contains("Status: 200"), "{out}");
+        assert!(out.contains("Tests:"), "{out}");
+        assert!(out.contains("PASS is ok"), "{out}");
+        assert!(out.contains("FAIL always fails: boom"), "{out}");
+        assert!(out.contains("hi from handler"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn cookies_are_shared_by_the_calls_of_one_server() {
+        // 回归：以前每次调用都新建 Dispatcher，登录拿到的会话 cookie 不会带到下一个请求
+        let upstream = httpmock::MockServer::start();
+        upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/login");
+            then.status(200).header("Set-Cookie", "session=abc; Path=/");
+        });
+        let me = upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/me")
+                .header("Cookie", "session=abc");
+            then.status(200);
+        });
+        let server = HttpMcpServer::new(PermissionTier::SafeWrite);
+        let base = upstream.url("");
+        let out = server
+            .run_request(params(format!("GET {base}/login\n"), Default::default()))
+            .await
+            .unwrap();
+        assert!(out.contains("Status: 200"), "{out}");
+
+        let out = server
+            .run_request(params(format!("GET {base}/me\n"), Default::default()))
+            .await
+            .unwrap();
+
+        assert!(out.contains("Status: 200"), "{out}");
+        me.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn client_global_is_shared_by_the_calls_of_one_server() {
+        let upstream = httpmock::MockServer::start();
+        upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/auth");
+            then.status(200)
+                .header("Content-Type", "application/json")
+                .body("{\"token\":\"abc123\"}");
+        });
+        let me = upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/me")
+                .header("Authorization", "Bearer abc123");
+            then.status(200);
+        });
+        let server = HttpMcpServer::new(PermissionTier::SafeWrite);
+        let base = upstream.url("");
+        server
+            .run_request(params(
+                format!("GET {base}/auth\n\n> {{% client.global.set(\"auth\", response.body.token); %}}\n"),
+                Default::default(),
+            ))
+            .await
+            .unwrap();
+        let out = server
+            .run_request(params(
+                format!("GET {base}/me\nAuthorization: Bearer {{{{auth}}}}\n"),
+                Default::default(),
+            ))
+            .await
+            .unwrap();
+
+        assert!(out.contains("Status: 200"), "{out}");
+        me.assert_hits(1);
+    }
 }

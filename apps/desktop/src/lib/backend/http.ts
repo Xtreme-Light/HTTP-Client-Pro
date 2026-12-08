@@ -5,6 +5,17 @@ export interface HttpAdapterOptions {
   token?: string;
 }
 
+/**
+ * 把变量表编码成能放进 HTTP 头 / 查询串的纯 ASCII 字符串：base64url(JSON)。
+ * 变量值常含非 ASCII（中文等），而 HTTP 头只允许可见 ASCII；后端用同样的格式解码。
+ */
+export function encodeVariables(vars: Record<string, string>): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(vars));
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
 /** REST adapter — talks to http-web (axum) via fetch. */
 export class HttpAdapter implements BackendAdapter {
   private baseUrl: string;
@@ -17,6 +28,12 @@ export class HttpAdapter implements BackendAdapter {
 
   private authHeaders(): Record<string, string> {
     return this.token ? { Authorization: `Bearer ${this.token}` } : {};
+  }
+
+  /** 有变量时才带 `X-Variables`，避免空环境也占一个请求头 */
+  private variablesHeader(vars?: Record<string, string>): Record<string, string> {
+    if (!vars || Object.keys(vars).length === 0) return {};
+    return { 'X-Variables': encodeVariables(vars) };
   }
 
   async health(): Promise<boolean> {
@@ -34,6 +51,7 @@ export class HttpAdapter implements BackendAdapter {
     const headers: Record<string, string> = {
       'Content-Type': 'text/plain',
       ...this.authHeaders(),
+      ...this.variablesHeader(opts?.variables),
     };
     if (opts?.saveDir) headers['X-Save-Dir'] = opts.saveDir;
     const res = await fetch(`${this.baseUrl}/execute`, {
@@ -53,6 +71,9 @@ export class HttpAdapter implements BackendAdapter {
   async *executeStream(source: string, opts?: ExecuteOptions): AsyncIterable<ExecuteEvent> {
     let url = `${this.baseUrl}/sse/execute?src=${encodeURIComponent(source)}`;
     if (opts?.saveDir) url += `&save_dir=${encodeURIComponent(opts.saveDir)}`;
+    if (opts?.variables && Object.keys(opts.variables).length > 0) {
+      url += `&vars=${encodeURIComponent(encodeVariables(opts.variables))}`;
+    }
     const res = await fetch(url, {
       headers: this.authHeaders(),
       signal: opts?.signal,
@@ -66,6 +87,22 @@ export class HttpAdapter implements BackendAdapter {
     const decoder = new TextDecoder();
     let buffer = '';
     let eventName = '';
+    let dataLines: string[] = [];
+
+    /** 按事件类型派发一个完整事件；没有 data 行的事件（如 keep-alive）不派发 */
+    const flushEvent = function* (name: string, data: string | null): Generator<ExecuteEvent> {
+      if (data === null) return;
+      if (name === 'done') {
+        try {
+          yield { type: 'done', response: JSON.parse(data) as DispatchResponse };
+        } catch (e) {
+          // 载荷不是合法 JSON 也要以 error 事件结束流，而不是让整个生成器抛出
+          yield { type: 'error', message: `invalid done event: ${e instanceof Error ? e.message : String(e)}` };
+        }
+      } else if (name === 'error') {
+        yield { type: 'error', message: data };
+      }
+    };
 
     while (true) {
       const { done, value } = await reader.read();
@@ -75,18 +112,22 @@ export class HttpAdapter implements BackendAdapter {
       const lines = buffer.split('\n');
       buffer = lines.pop() ?? '';
 
-      for (const line of lines) {
-        if (line.startsWith('event:')) {
+      for (const raw of lines) {
+        // CRLF 流的行尾 \r 一并去掉
+        const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+        // 空行 = 事件结束（SSE 规范）；多行 data: 按 \n 拼接
+        if (line === '') {
+          yield* flushEvent(eventName, dataLines.length > 0 ? dataLines.join('\n') : null);
+          eventName = '';
+          dataLines = [];
+        } else if (line.startsWith('event:')) {
           eventName = line.slice(6).trim();
         } else if (line.startsWith('data:')) {
-          const data = line.slice(5).trim();
-          if (eventName === 'done') {
-            yield { type: 'done', response: JSON.parse(data) as DispatchResponse };
-          } else if (eventName === 'error') {
-            yield { type: 'error', message: data };
-          }
+          dataLines.push(line.slice(5).replace(/^ /, ''));
         }
       }
     }
+    // 流在事件结束前（没有 trailing 空行）就断了 — 把最后这个事件派发出去
+    yield* flushEvent(eventName, dataLines.length > 0 ? dataLines.join('\n') : null);
   }
 }

@@ -165,6 +165,68 @@ fn body_terminator_at_separator() {
     }
 }
 
+// --- `<` that is not an input-file-ref (spec 3.2.3) ---
+//
+// 回归：以前任何以 `<` 开头的行都被当成 body 终止符，XML / HTML 请求体整段丢失。
+
+#[test]
+fn inline_xml_body_is_not_mistaken_for_a_file_ref() {
+    let src = "POST http://example.com/api\nContent-Type: application/xml\n\n<root>\n  <a>1</a>\n</root>\n";
+    let req = first_req(src);
+    match req.body {
+        Some(MessageBody::Inline { content }) => {
+            assert_eq!(content, "<root>\n  <a>1</a>\n</root>")
+        }
+        other => panic!("expected Inline body, got {other:?}"),
+    }
+}
+
+#[test]
+fn inline_html_body_single_line() {
+    let src = "POST http://example.com/api\nContent-Type: text/html\n\n<!DOCTYPE html><html><body>hi</body></html>\n";
+    let req = first_req(src);
+    match req.body {
+        Some(MessageBody::Inline { content }) => {
+            assert_eq!(content, "<!DOCTYPE html><html><body>hi</body></html>")
+        }
+        other => panic!("expected Inline body, got {other:?}"),
+    }
+}
+
+#[test]
+fn inline_xml_body_directly_after_headers() {
+    // 没有 headers / body 之间的空行：`<root>` 不能被当成 (无冒号的) header 吃掉
+    let src = "POST http://example.com/api\nContent-Type: application/xml\n<root/> \n";
+    let req = first_req(src);
+    assert_eq!(req.headers.len(), 1);
+    match req.body {
+        Some(MessageBody::Inline { content }) => assert_eq!(content, "<root/>"),
+        other => panic!("expected Inline body, got {other:?}"),
+    }
+}
+
+#[test]
+fn inline_xml_body_still_stops_at_a_trailer() {
+    let src = "POST http://example.com/api\n\n<a>\n  <b>x</b>\n</a>\n<> expected.xml\n";
+    let req = first_req(src);
+    match req.body {
+        Some(MessageBody::Inline { content }) => assert_eq!(content, "<a>\n  <b>x</b>\n</a>"),
+        other => panic!("expected Inline body, got {other:?}"),
+    }
+    assert_eq!(req.response_ref.as_deref(), Some("expected.xml"));
+}
+
+#[test]
+fn input_file_ref_with_tab_after_lt_is_still_a_file_ref() {
+    // `required-whitespace` 也包括 tab
+    let src = "POST http://example.com/add\n\n<\t./input.json\n";
+    let req = first_req(src);
+    match req.body {
+        Some(MessageBody::FileRef { path }) => assert_eq!(path, "./input.json"),
+        other => panic!("expected FileRef body, got {other:?}"),
+    }
+}
+
 #[test]
 fn body_terminator_at_response_handler() {
     // Body stops at the response-handler marker `> ` (spec 3.2.3 message-line).
@@ -184,4 +246,68 @@ fn body_terminator_at_response_ref() {
         Some(MessageBody::Inline { content }) => assert_eq!(content, "body line"),
         other => panic!("expected Inline body, got {other:?}"),
     }
+}
+
+// --- spec 2.4: comments inside a request body, with or without indent ---
+
+#[test]
+fn indented_comment_lines_inside_a_body_are_dropped() {
+    // 回归：以前缩进的注释行被当作正文原样发送
+    let src = "POST http://example.com/add\nContent-Type: text/plain\n\nfirst\n    # not part of the body\n  // neither is this\nlast\n";
+    let req = first_req(src);
+    match req.body {
+        Some(MessageBody::Inline { content }) => assert_eq!(content, "first\nlast"),
+        other => panic!("expected Inline body, got {other:?}"),
+    }
+}
+
+#[test]
+fn indented_comment_lines_inside_a_multipart_part_are_dropped() {
+    let src = "POST http://example.com/add\nContent-Type: multipart/form-data; boundary=abcd\n\n--abcd\nContent-Disposition: form-data; name=\"text\"\n\nfirst\n    # a comment\nlast\n--abcd--\n";
+    let f = parse_file(src).unwrap();
+    match &f.requests[0].body {
+        Some(MessageBody::Multipart { parts, .. }) => {
+            assert_eq!(parts.len(), 1);
+            assert_eq!(
+                parts[0].body,
+                MessagePartBody::Inline {
+                    content: "first\nlast".to_string()
+                }
+            );
+        }
+        other => panic!("expected Multipart body, got {other:?}"),
+    }
+}
+
+// --- spec 3.2.4 / 3.2.5: any whitespace after `>` and `<>` ---
+
+#[test]
+fn response_handler_file_ref_accepts_any_whitespace_after_the_marker() {
+    // `'>' required-whitespace file-path` — required-whitespace includes tabs
+    let f = parse_file("GET http://example.com\n>\thandler.js\n").unwrap();
+    assert_eq!(
+        f.requests[0].response_handler,
+        Some(ResponseHandler::FileRef {
+            path: "handler.js".to_string()
+        })
+    );
+}
+
+#[test]
+fn response_ref_accepts_any_whitespace_after_the_marker() {
+    let f = parse_file("GET http://example.com\n<>\tprevious.json\n").unwrap();
+    assert_eq!(f.requests[0].response_ref.as_deref(), Some("previous.json"));
+}
+
+#[test]
+fn handler_after_a_blank_line_following_an_output_redirect_is_kept() {
+    // 回归：`>>` 与 `> {% … %}` 之间隔一个空行时，脚本被丢弃并报一条假的请求行诊断
+    let f = parse_file("GET http://example.com\n>> ./out.json\n\n> {% client.log(\"x\"); %}\n")
+        .unwrap();
+    assert!(f.diagnostics.is_empty(), "{:?}", f.diagnostics);
+    assert!(matches!(
+        f.requests[0].response_handler,
+        Some(ResponseHandler::Inline { .. })
+    ));
+    assert!(f.requests[0].output_redirect.is_some());
 }

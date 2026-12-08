@@ -13,7 +13,13 @@ import { setSourceFlusher, useRunCurrent } from '../composables/useRunCurrent';
 import { httpExtensions, runGutter } from '../lib/codemirror/extensions';
 import { targetsOf } from '../lib/codemirror/completions';
 import { buildEditorTheme } from '../lib/codemirror/editor-theme';
-import { clearRunStatuses, onRunStatusChange } from '../lib/codemirror/run-status';
+import {
+  activeRunDoc,
+  clearRunStatuses,
+  onRunStatusChange,
+  pruneRunDocs,
+  setActiveRunDoc,
+} from '../lib/codemirror/run-status';
 import { blockToCurl } from '../lib/codemirror/http-to-curl';
 import { formatDocumentCommand } from '../lib/codemirror/format';
 import { gotoNextLineCommand } from '../lib/codemirror/commands';
@@ -34,12 +40,22 @@ const themeCompartment = new Compartment();
 const keymapCompartment = new Compartment();
 const historyCompartment = new Compartment();
 const runGutterCompartment = new Compartment();
+// 语法高亮 / 变量装饰 / 补全：环境变量变化后要整体重配置（装饰插件只在文档、视口变化时重建）
+const httpExtCompartment = new Compartment();
 const readOnlyCompartment = new Compartment();
 const lineWrapCompartment = new Compartment();
 
 /** 构建长行折行扩展（关闭时长行不换行，横向滚动查看） */
 function buildLineWrapExt(wrap: boolean) {
   return wrap ? [EditorView.lineWrapping] : [];
+}
+
+/** 按当前环境构建语法扩展 — `{{var}}` 是否已定义取决于选中的环境及其变量 */
+function buildHttpExtensions() {
+  return httpExtensions((name) => envStore.isDefined(name), {
+    knownUrls,
+    variableNames: () => Object.keys(envStore.vars),
+  });
 }
 
 /** 当前激活标签是否为只读示例 */
@@ -137,6 +153,9 @@ function onContextMenu(e: MouseEvent) {
   if (!view) return;
   const pos = view.posAtCoords({ x: e.clientX, y: e.clientY });
   if (pos == null) return;
+  // 右键时刚敲的内容可能还在防抖窗口内没写回 store — 先冲刷，
+  // 否则按旧行号定位，复制到的是别的请求块。
+  flushPendingSource();
   const lineIdx = view.state.doc.lineAt(pos).number - 1;
   const idx = requestStore.blocks.findIndex((b) => lineIdx >= b.startLine && lineIdx < b.endLine);
   if (idx < 0) return;
@@ -186,7 +205,7 @@ async function copyRawBlock() {
   const block = requestStore.blocks[menu.blockIndex];
   if (!block) return;
   const lines = requestStore.source.split('\n');
-  const raw = lines.slice(block.startLine, block.endLine).join('\n');
+  const raw = lines.slice(block.sourceStartLine, block.endLine).join('\n');
   await copyToClipboard(raw);
 }
 
@@ -271,10 +290,7 @@ onMounted(() => {
 
   const extensions = [
     lineNumbers(),
-    ...httpExtensions((name) => envStore.isDefined(name), {
-      knownUrls,
-      variableNames: () => Object.keys(envStore.vars),
-    }),
+    httpExtCompartment.of(buildHttpExtensions()),
     runGutterCompartment.of(runGutter()),
     historyCompartment.of(history()),
     readOnlyCompartment.of(buildReadOnlyExt(isExampleActive())),
@@ -288,8 +304,13 @@ onMounted(() => {
       // 外部同步事务标记：仅同步文档，不触发 dirty / store 回写
       const isSync = update.transactions.some((tr) => tr.annotation(externalSync));
       if (update.docChanged) {
-        // 文档变更后行号失效 → 清空执行状态徽标
-        clearRunStatuses();
+        if (workspaceStore.activeTabPath !== activeRunDoc()) {
+          // 标签页切换：换的是文档，新文档有自己的徽标记录，这里不清
+          setActiveRunDoc(workspaceStore.activeTabPath);
+        } else {
+          // 同一文档内容变更后行号失效 → 清空它的执行状态徽标
+          clearRunStatuses();
+        }
       }
       if (update.docChanged && !isSync && !isExampleActive()) {
         const newSource = update.state.sliceDoc();
@@ -371,6 +392,26 @@ watch(
       view.dispatch({ effects: historyCompartment.reconfigure(history()) });
     }
   },
+);
+
+// 标签页切换 → 执行状态徽标读写切到新文档
+// （内容相同的两个文件不会触发文档替换，所以除了 updateListener 还要单独监听）
+watch(() => workspaceStore.activeTabPath, (path) => setActiveRunDoc(path), { immediate: true });
+
+// 标签页关闭 / 增减 → 丢弃已关闭标签页的徽标记录
+watch(
+  () => workspaceStore.tabs.map((t) => t.path).join('\n'),
+  () => pruneRunDocs(workspaceStore.tabs.map((t) => t.path)),
+);
+
+// 环境切换 / 变量增删改 → {{var}} 的已定义 / 未定义装饰随之刷新
+// （变量装饰插件只在文档和视口变化时重建，光靠它自己不会感知环境变化）
+watch(
+  () => [envStore.current, envStore.vars],
+  () => {
+    view?.dispatch({ effects: httpExtCompartment.reconfigure(buildHttpExtensions()) });
+  },
+  { deep: true },
 );
 
 // 编辑器 color scheme 变更 → 重配置主题

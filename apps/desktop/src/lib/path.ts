@@ -20,3 +20,19 @@ export function dirName(p: string): string {
   const idx = norm.lastIndexOf('/');
   return idx <= 0 ? '' : norm.slice(0, idx);
 }
+
+/**
+ * 路径重定位 — `p` 等于 `oldRoot` 或位于 `oldRoot` 目录之下时，把该前缀改写为 `newRoot`；
+ * 无关路径返回 null。
+ * 磁盘上的文件 / 目录被重命名或移动后，用它让标签页、展开状态、请求集合跟着新路径走。
+ * 例：`relocatePath('/ws/api/v1.http', '/ws/api', '/ws/apis')` → `'/ws/apis/v1.http'`。
+ */
+export function relocatePath(p: string, oldRoot: string, newRoot: string): string | null {
+  const target = normalizePath(p);
+  const from = normalizePath(oldRoot);
+  const to = normalizePath(newRoot);
+  // 空前缀会匹配所有路径 — 没有旧路径就什么都不改
+  if (!from) return null;
+  if (target === from) return to;
+  return target.startsWith(`${from}/`) ? to + target.slice(from.length) : null;
+}

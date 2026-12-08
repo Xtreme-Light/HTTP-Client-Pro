@@ -63,3 +63,18 @@ describe('blockToCurl', () => {
     expect(curl).toContain(`--data-raw '{"token": "t0k"}'`);
   });
 });
+
+describe('blockToCurl — 请求体来自文件', () => {
+  // 回归：`< ./input.json` 以前被当成普通正文放进 --data-raw
+  it('outputs --data-binary @file for a file reference body', () => {
+    const out = blockToCurl({
+      method: 'POST',
+      target: 'http://x/api',
+      headers: [],
+      body: '',
+      bodyFileRef: './input.json',
+    });
+    expect(out).toBe("curl -X POST 'http://x/api' \\\n  --data-binary '@./input.json'");
+  });
+});
+

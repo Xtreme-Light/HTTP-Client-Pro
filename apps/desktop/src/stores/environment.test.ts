@@ -160,3 +160,55 @@ describe('environment store persistence', () => {
     expect(parsed.dev['auto-key']).toBe('auto-val');
   });
 });
+
+describe('environment store load — shape validation', () => {
+  // 回归：以前只要是个对象就整体照单全收，损坏 / 旧格式的数据会让某个环境变成
+  // 字符串、数组甚至缺省环境消失
+  it('drops environments whose value is not a variable map', () => {
+    localStorage.setItem(
+      'http-client-pro:envs',
+      JSON.stringify({ dev: 'oops', prod: { host: 'p' }, list: ['a'] }),
+    );
+    const s = useEnvironmentStore();
+    s.load();
+    expect(s.envNames).toEqual(['prod']);
+    expect(s.current).toBe('prod');
+    expect(s.vars).toEqual({ host: 'p' });
+  });
+
+  it('keeps only string values inside a map', () => {
+    localStorage.setItem(
+      'http-client-pro:envs',
+      JSON.stringify({ dev: { host: 'h', port: 8080, flag: true, nested: { a: 1 } } }),
+    );
+    const s = useEnvironmentStore();
+    s.load();
+    expect(s.vars).toEqual({ host: 'h', port: '8080', flag: 'true' });
+  });
+
+  it('ignores a non-object payload and keeps the defaults', () => {
+    localStorage.setItem('http-client-pro:envs', JSON.stringify(['dev']));
+    const s = useEnvironmentStore();
+    s.load();
+    expect(s.envNames).toEqual(['dev', 'staging']);
+  });
+
+  it('falls back to a remaining environment when the stored current one was dropped', () => {
+    localStorage.setItem(
+      'http-client-pro:envs',
+      JSON.stringify({ staging: { host: 's' }, gone: 'not-a-map' }),
+    );
+    localStorage.setItem('http-client-pro:current-env', 'gone');
+    const s = useEnvironmentStore();
+    s.load();
+    expect(s.envNames).toEqual(['staging']);
+    expect(s.current).toBe('staging');
+    expect(s.vars).toEqual({ host: 's' });
+  });
+
+  it('does not treat prototype property names as environments', () => {
+    const s = useEnvironmentStore();
+    s.setCurrent('constructor');
+    expect(s.current).toBe('dev');
+  });
+});

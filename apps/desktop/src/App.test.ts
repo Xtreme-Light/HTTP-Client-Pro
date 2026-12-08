@@ -3,9 +3,16 @@ import { mount, flushPromises } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { useWorkspaceStore } from './stores/workspace';
 import { useRequestStore } from './stores/request';
+import { useRequestsStore } from './stores/requests';
+import { useSettingsStore } from './stores/settings';
 
 /** 内存虚拟文件系统 — 模拟 Tauri 侧的文件命令 */
-const vfs = vi.hoisted(() => ({ files: new Map<string, string>(), calls: [] as string[] }));
+const vfs = vi.hoisted(() => ({
+  files: new Map<string, string>(),
+  calls: [] as string[],
+  /** 「另存为」对话框返回的路径 */
+  savePath: null as string | null,
+}));
 
 vi.mock('./lib/backend/fs', () => ({
   getFs: () => ({
@@ -34,6 +41,7 @@ vi.mock('./lib/backend/fs', () => ({
     async getDefaultWorkspace() { return '/ws'; },
     async pickDirectory() { return null; },
     async pickFile() { return null; },
+    async pickSavePath() { return vfs.savePath; },
   }),
 }));
 
@@ -80,22 +88,36 @@ const STUBS = {
   Pane: { template: '<div><slot /></div>' },
 };
 
+/**
+ * 本用例挂载的 App 实例 — 用例结束后统一卸载。
+ * 不卸载的话，旧实例的 window 监听器会继续响应后面用例派发的事件，
+ * 而旧 store 的 action 一执行就把 Pinia 的活动实例切回旧 store，断言全读到上一个用例的状态。
+ */
+const mountedApps: ReturnType<typeof mount>[] = [];
+
 function mountApp() {
-  return mount(App, { global: { stubs: STUBS } });
+  const wrapper = mount(App, { global: { stubs: STUBS } });
+  mountedApps.push(wrapper);
+  return wrapper;
 }
+
+afterEach(() => {
+  mountedApps.splice(0).forEach((w) => w.unmount());
+});
 
 beforeEach(() => {
   setActivePinia(createPinia());
   localStorage.clear();
   vfs.files.clear();
   vfs.calls.length = 0;
+  vfs.savePath = null;
   win.closeHandlers.length = 0;
   win.destroyed = 0;
 });
 
 describe('first launch bootstrap', () => {
   it('starts blank without tabs and does not create any default file', async () => {
-    const wrapper = mountApp();
+    mountApp();
     await flushPromises();
 
     const ws = useWorkspaceStore();
@@ -104,7 +126,6 @@ describe('first launch bootstrap', () => {
     expect(vfs.calls.filter((c) => c.startsWith('write:'))).toEqual([]);
     // Default 工作区根仍由侧栏初始化
     expect(ws.roots.map((r) => r.path)).toEqual(['/ws']);
-    wrapper.unmount();
   });
 
   it('saves the latest tab content, not the debounced editor store', async () => {
@@ -141,6 +162,51 @@ describe('first launch bootstrap', () => {
   });
 });
 
+describe('save as', () => {
+  function dispatchSaveAs(detail: { path?: string } = {}) {
+    window.dispatchEvent(new CustomEvent('app:save-as', { detail }));
+  }
+
+  it('keeps the request history of an untitled tab attached to the saved file', async () => {
+    mountApp();
+    await flushPromises();
+
+    const ws = useWorkspaceStore();
+    await ws.createUntitledTab();
+    useRequestsStore().startRun({
+      identityKey: 'untitled-1::登录', name: '登录', method: 'POST', target: 'http://x/post',
+      filePath: 'untitled-1', source: '',
+    });
+    vfs.savePath = '/ws/login.http';
+
+    dispatchSaveAs();
+    await flushPromises();
+
+    expect(ws.tabs.map((t) => [t.path, t.name])).toEqual([['/ws/login.http', 'login.http']]);
+    expect(ws.isDirty).toBe(false);
+    expect(useRequestsStore().entries[0]).toMatchObject({
+      filePath: '/ws/login.http', identityKey: '/ws/login.http::登录',
+    });
+  });
+
+  it('does not evict another tab when saving an untitled tab at the tab limit', async () => {
+    mountApp();
+    await flushPromises();
+    useSettingsStore().maxTabs = 2;
+    const ws = useWorkspaceStore();
+    await ws.openFile('/ws/a.http', 'a.http', '### a');
+    await ws.createUntitledTab();
+    vfs.savePath = '/ws/new.http';
+
+    dispatchSaveAs();
+    await flushPromises();
+
+    // 未命名标签是被替换而不是新增：不弹淘汰询问，也不挤掉 a.http
+    expect(ws.pendingEviction).toBeNull();
+    expect(ws.tabs.map((t) => t.path)).toEqual(['/ws/a.http', '/ws/new.http']);
+  });
+});
+
 describe('session persistence', () => {
   const SESSION_KEY = 'http-client-pro:session';
 
@@ -156,7 +222,7 @@ describe('session persistence', () => {
 
   it('autosaves the session without any unload event', async () => {
     vi.useFakeTimers();
-    const wrapper = mountApp();
+    mountApp();
     await vi.advanceTimersByTimeAsync(400);
 
     const ws = useWorkspaceStore();
@@ -166,11 +232,10 @@ describe('session persistence', () => {
     const session = readSession();
     expect(session.activeTabPath).toBe('/ws/a.http');
     expect(session.tabs.map((t) => t.path)).toEqual(['/ws/a.http']);
-    wrapper.unmount();
   });
 
   it('flushes the session when Tauri requests the window to close', async () => {
-    const wrapper = mountApp();
+    mountApp();
     await flushPromises();
 
     const ws = useWorkspaceStore();
@@ -187,7 +252,6 @@ describe('session persistence', () => {
     const session = readSession();
     expect(session.tabs[0].content).toBe('### latest');
     expect(session.tabs[0].isDirty).toBe(true);
-    wrapper.unmount();
   });
 
   it('restores the previous session without writing any file', async () => {
@@ -200,7 +264,7 @@ describe('session persistence', () => {
       activeTabPath: '/ws/a.http',
     }));
 
-    const wrapper = mountApp();
+    mountApp();
     await flushPromises();
 
     const ws = useWorkspaceStore();
@@ -210,6 +274,5 @@ describe('session persistence', () => {
     expect(ws.getTab('/ws/b.http')!.content).toBe('### unsaved');
     expect(useRequestStore().source).toBe('### from disk');
     expect(vfs.calls.filter((c) => c.startsWith('write:'))).toEqual([]);
-    wrapper.unmount();
   });
 });

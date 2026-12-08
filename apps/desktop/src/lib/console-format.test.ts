@@ -151,3 +151,99 @@ describe('formatConsole', () => {
     expect(out).toContain('Content length: 0 bytes (0 B)');
   });
 });
+
+describe('formatConsole — 脚本结果与循环', () => {
+  // 回归：响应处理脚本的 tests / logs / 诊断以前根本不显示
+  it('lists handler tests, logs, errors and written files after the summary', () => {
+    const out = formatConsole({
+      method: 'GET',
+      target: 'https://x.test/api',
+      response: resp({
+        status: 200,
+        headers: {},
+        body: '',
+        script: {
+          tests: [
+            { name: 'ok', passed: true },
+            { name: 'bad', passed: false, message: 'boom' },
+          ],
+          logs: ['hello', 'world'],
+          diagnostics: ['script error: ReferenceError: nope'],
+        },
+        files_written: ['/ws/out.json'],
+      }),
+    });
+    const lines = out.split('\n');
+    expect(out).toContain('Test passed: ok');
+    expect(out).toContain('Test failed: bad — boom');
+    expect(out).toContain('Script output:\nhello\nworld');
+    expect(out).toContain('Script error: script error: ReferenceError: nope');
+    expect(out).toContain('File written: /ws/out.json');
+    // 摘要行在前，脚本结果紧随其后
+    const summary = lines.findIndex((l) => l.startsWith('Response code:'));
+    const firstTest = lines.findIndex((l) => l.startsWith('Test passed:'));
+    expect(summary).toBeGreaterThan(-1);
+    expect(firstTest).toBe(summary + 1);
+  });
+
+  it('keeps repeated response headers from header_list', () => {
+    const out = formatConsole({
+      method: 'GET',
+      target: 'https://x.test',
+      response: {
+        status: 200,
+        headers: { 'set-cookie': 'b=2' },
+        header_list: [
+          ['set-cookie', 'a=1'],
+          ['set-cookie', 'b=2'],
+          ['content-type', 'text/plain'],
+        ],
+        body: '',
+        elapsed_ms: 1,
+        url: 'https://x.test',
+      },
+    });
+    expect(out).toContain('set-cookie: a=1\nset-cookie: b=2\ncontent-type: text/plain');
+  });
+
+  it('prints every loop iteration in order, the last one last', () => {
+    const iteration = (status: number, url: string): DispatchResponse => ({
+      status,
+      headers: {},
+      body: '',
+      elapsed_ms: 1,
+      url,
+      script: { logs: [`log ${status}`] },
+    });
+    const out = formatConsole({
+      method: 'GET',
+      target: 'https://x.test/items/{{$$.ids}}',
+      response: {
+        ...iteration(202, 'https://x.test/items/3'),
+        iterations: [iteration(200, 'https://x.test/items/1'), iteration(201, 'https://x.test/items/2')],
+      },
+    });
+    expect(out).toContain('iteration 1/3');
+    expect(out).toContain('iteration 3/3');
+    const first = out.indexOf('HTTP/1.1 200 OK');
+    const second = out.indexOf('HTTP/1.1 201 Created');
+    const third = out.indexOf('HTTP/1.1 202 Accepted');
+    expect(first).toBeGreaterThan(-1);
+    expect(first).toBeLessThan(second);
+    expect(second).toBeLessThan(third);
+    // 请求行只在最前面出现一次
+    expect(out.startsWith('GET https://x.test/items/{{$$.ids}}\n')).toBe(true);
+  });
+
+  it('adds nothing when there is no script result', () => {
+    const out = formatConsole({
+      method: 'GET',
+      target: 'https://x.test',
+      response: resp({ status: 200, body: '', headers: {} }),
+    });
+    expect(out).not.toContain('Test ');
+    expect(out).not.toContain('Script ');
+    expect(out).not.toContain('iteration');
+  });
+});
+

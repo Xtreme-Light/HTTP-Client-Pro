@@ -13,14 +13,13 @@
 //! state persists across requests, mirroring the JetBrains HTTP Client session.
 //! `client.exit()` stops the run early.
 
-use crate::dispatch::{
-    write_output_redirect, write_response_ref, DispatchResponse, Dispatcher, SendOptions,
-};
+use crate::dispatch::{DispatchResponse, Dispatcher, SendOptions};
 use crate::env::{Environment, Layer, VarValue};
 use crate::error::{CoreError, Diagnostic, ErrorKind, Result, Span};
-use crate::execute::{expand_iterations, prepare_with, DiskResolver};
-use crate::handler::{HandlerInput, HandlerRuntime, RequestInfo, TestResult};
-use crate::model::{Request, RequestsFile, ResponseHandler};
+use crate::execute::{expand_iterations, prepare_with, DiskResolver, PreparedRequest};
+use crate::handler::{HandlerInput, HandlerRuntime};
+use crate::model::{HeaderField, Request, RequestsFile, ResponseHandler};
+use crate::run::{persist_outputs, request_info, GlobalStore, RequestInfo, SingleRun, TestResult};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -100,18 +99,12 @@ pub async fn run_file_with(
         .clone()
         .or_else(|| path.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
-    run_parsed(
-        &file,
-        env,
-        &base_dir,
-        opts.request.as_deref(),
-        dispatcher,
-    )
-    .await
+    run_parsed(&file, env, &base_dir, opts.request.as_deref(), dispatcher).await
 }
 
 /// Run an already-parsed file. `base_env` carries env-file values; the runner
-/// clones it per request and overlays script globals + per-iteration bindings.
+/// clones it per request and overlays the file's `@name = value` variables,
+/// script globals set by earlier requests, and per-iteration bindings.
 pub async fn run_parsed(
     file: &RequestsFile,
     base_env: Environment,
@@ -120,85 +113,51 @@ pub async fn run_parsed(
     dispatcher: &Dispatcher,
 ) -> Result<FileReport> {
     let mut runtime = HandlerRuntime::new();
-    let resolver = DiskResolver::new(base_dir);
     let mut report = FileReport::default();
 
     for req in select_requests(&file.requests, request_filter) {
-        // Fresh working env per request: env-file layers + script globals set
-        // by earlier requests. The Request layer starts empty.
+        // Fresh working env per request. The Request layer starts empty.
         let mut work = base_env.clone();
         work.set_project_root(base_dir);
+        for (name, value) in &file.variables {
+            work.set_value(Layer::File, name.clone(), VarValue::Str(value.clone()));
+        }
         overlay_globals(&runtime, &mut work);
 
-        // Initial prepare so the pre-request script sees a populated `request`.
-        let prepared0 = prepare_with(req, &work, &resolver)?;
-        let mut info = request_info(&prepared0, 0, Vec::new());
-
-        if let Some(prs) = &req.pre_request_script {
-            run_handler(&mut runtime, prs, None, &info, &work, base_dir)?;
-            apply_writes(&mut runtime, &mut work);
-            overlay_globals(&runtime, &mut work);
-        }
-
-        let iterations = expand_iterations(req, &work);
         let mut req_report = RequestReport {
             name: req.name.clone(),
             iterations: Vec::new(),
         };
-
-        for it in iterations {
-            // Bind this iteration's JSONPath template values into the Request
-            // layer so `{{$.clients..id}}` substitutes to the bound value.
-            for (key, value) in &it.bindings {
-                work.set_value(Layer::Request, key.clone(), value.clone());
-            }
-            let prepared = prepare_with(req, &work, &resolver)?;
-            info = request_info(&prepared, it.index, it.template_values.clone());
-
-            let opts = SendOptions::from_request(req);
-            let resp = dispatcher.send_prepared_with(&prepared, &opts).await?;
-
-            if let Some(rh) = &req.response_handler {
-                run_handler(&mut runtime, rh, Some(&resp), &info, &work, base_dir)?;
-            }
-
-            let tests = runtime.take_tests();
-            let diagnostics = runtime.take_diagnostics();
-            let logs = runtime.take_logs();
-            apply_writes(&mut runtime, &mut work);
-
-            if let Some(redirect) = &req.output_redirect {
-                write_output_redirect(&resp, redirect, &work, Some(base_dir))?;
-            }
-            if let Some(response_ref) = &req.response_ref {
-                write_response_ref(&resp, response_ref, Some(base_dir))?;
-            }
-
-            for t in &tests {
-                if t.passed {
-                    report.tests_passed += 1;
-                } else {
-                    report.tests_failed += 1;
+        let flow = execute_request(
+            req,
+            &mut work,
+            &mut runtime,
+            base_dir,
+            dispatcher,
+            &mut |run| {
+                for t in &run.tests {
+                    if t.passed {
+                        report.tests_passed += 1;
+                    } else {
+                        report.tests_failed += 1;
+                    }
                 }
-            }
-            report.logs.extend(logs.iter().cloned());
-            req_report.iterations.push(IterationReport {
-                index: it.index,
-                url: resp.url.clone(),
-                status: resp.status,
-                elapsed_ms: resp.elapsed.as_millis() as u64,
-                tests,
-                diagnostics,
-                logs,
-            });
-
-            if runtime.exit_requested() {
-                break;
-            }
-        }
-
+                report.logs.extend(run.logs.iter().cloned());
+                req_report.iterations.push(IterationReport {
+                    index: run.index,
+                    url: run.response.url.clone(),
+                    status: run.response.status,
+                    elapsed_ms: run.response.elapsed.as_millis() as u64,
+                    tests: run.tests,
+                    diagnostics: run.diagnostics,
+                    logs: run.logs,
+                });
+                Ok(())
+            },
+        )
+        .await?;
         report.requests.push(req_report);
-        if runtime.exit_requested() {
+        if flow.exit {
             break;
         }
     }
@@ -211,18 +170,144 @@ pub async fn run_parsed(
 fn select_requests<'a>(all: &'a [Request], filter: Option<&str>) -> Vec<&'a Request> {
     match filter {
         None => all.iter().collect(),
-        Some(s) => {
-            if let Some(r) = all.iter().find(|r| r.name.as_deref() == Some(s)) {
-                return vec![r];
-            }
-            if let Ok(idx) = s.parse::<usize>() {
-                if idx >= 1 && idx <= all.len() {
-                    return vec![&all[idx - 1]];
-                }
-            }
-            Vec::new()
+        Some(_) => crate::run::select_request(all, filter)
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// What the scripts of one request decided about the rest of the run.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RequestFlow {
+    /// A pre-request script called `client.exit()`: nothing was sent.
+    pub pre_request_exit: bool,
+    /// `client.exit()` was called — no later iteration or request should run.
+    pub exit: bool,
+}
+
+/// Run every loop iteration of `req`, handing each finished iteration to
+/// `sink` as soon as its response handler has run. `work` is this request's
+/// working environment; the scripts' `request.variables.set` writes land in
+/// it, so `{{var}}` in the request resolves to them.
+///
+/// Shared by the whole-file runner and by single-request execution
+/// ([`crate::run`]), so both run scripts exactly the same way.
+pub(crate) async fn execute_request(
+    req: &Request,
+    work: &mut Environment,
+    runtime: &mut HandlerRuntime,
+    base_dir: &Path,
+    dispatcher: &Dispatcher,
+    sink: &mut (dyn FnMut(SingleRun) -> Result<()> + Send),
+) -> Result<RequestFlow> {
+    let resolver = DiskResolver::new(base_dir);
+
+    // Initial prepare so the pre-request script sees a populated `request`.
+    let mut prepared0 = prepare_with(req, work, &resolver)?;
+    apply_global_headers(runtime, &mut prepared0);
+    let info0 = request_info(&prepared0, 0, Vec::new());
+
+    if let Some(prs) = &req.pre_request_script {
+        run_handler(runtime, prs, None, &info0, work, base_dir)?;
+        apply_writes(runtime, work);
+        overlay_globals(runtime, work);
+        // `client.exit()` before dispatch means "do not send this one" — and,
+        // as with a response handler, nothing after it runs either.
+        if runtime.exit_requested() {
+            return Ok(RequestFlow {
+                pre_request_exit: true,
+                exit: true,
+            });
         }
     }
+
+    let iterations = expand_iterations(req, work);
+    let mut exit = false;
+    for it in iterations {
+        // Bind this iteration's JSONPath template values into the Request
+        // layer so `{{$.clients..id}}` substitutes to the bound value.
+        for (key, value) in &it.bindings {
+            work.set_value(Layer::Request, key.clone(), value.clone());
+        }
+        let mut prepared = prepare_with(req, work, &resolver)?;
+        // Headers registered by this request's pre-request script, by an
+        // earlier iteration's handler, or by an earlier request of the file.
+        apply_global_headers(runtime, &mut prepared);
+        let info = request_info(&prepared, it.index, it.template_values.clone());
+
+        let opts = SendOptions::from_request(req);
+        let resp = dispatcher.send_prepared_with(&prepared, &opts).await?;
+
+        if let Some(rh) = &req.response_handler {
+            run_handler(runtime, rh, Some(&resp), &info, work, base_dir)?;
+        }
+
+        let tests = runtime.take_tests();
+        let diagnostics = runtime.take_diagnostics();
+        let logs = runtime.take_logs();
+        apply_writes(runtime, work);
+        let files_written = persist_outputs(&resp, req, work, base_dir)?;
+        exit = runtime.exit_requested();
+
+        sink(SingleRun {
+            index: it.index,
+            response: resp,
+            request: info,
+            tests,
+            logs,
+            diagnostics,
+            files_written,
+            exit_requested: exit,
+        })?;
+        if exit {
+            break;
+        }
+    }
+
+    Ok(RequestFlow {
+        pre_request_exit: false,
+        exit,
+    })
+}
+
+/// Run one request with its scripts on behalf of [`crate::run::run_request`].
+///
+/// `globals` is the session's `client.global` store: its values are visible to
+/// this request, and what the scripts changed is written back afterwards.
+pub(crate) async fn run_request_with_scripts(
+    req: &Request,
+    env: &Environment,
+    base_dir: Option<&Path>,
+    dispatcher: &Dispatcher,
+    globals: Option<&GlobalStore>,
+) -> Result<Vec<SingleRun>> {
+    let base_dir = base_dir.unwrap_or(Path::new("."));
+    let mut runtime = HandlerRuntime::new();
+    let before = globals.map(GlobalStore::snapshot).unwrap_or_default();
+    runtime.set_globals(before.clone());
+
+    let mut work = env.clone();
+    work.set_project_root(base_dir);
+    overlay_globals(&runtime, &mut work);
+
+    let mut runs = Vec::new();
+    execute_request(
+        req,
+        &mut work,
+        &mut runtime,
+        base_dir,
+        dispatcher,
+        &mut |run| {
+            runs.push(run);
+            Ok(())
+        },
+    )
+    .await?;
+
+    if let Some(store) = globals {
+        store.reconcile(&before, &runtime.globals());
+    }
+    Ok(runs)
 }
 
 /// Mirror the handler runtime's `client.global.*` store into `env`'s Global
@@ -233,33 +318,25 @@ fn overlay_globals(runtime: &HandlerRuntime, env: &mut Environment) {
     }
 }
 
+/// Add the headers registered through `client.global.headers.set(...)` to a
+/// prepared request. A header the request declares itself wins over the global
+/// one of the same name.
+fn apply_global_headers(runtime: &HandlerRuntime, prepared: &mut PreparedRequest) {
+    for (name, value) in runtime.global_headers() {
+        if !prepared
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case(&name))
+        {
+            prepared.headers.push(HeaderField { name, value });
+        }
+    }
+}
+
 /// Apply the variable writes a script requested (`request.variables.set`).
 fn apply_writes(runtime: &mut HandlerRuntime, env: &mut Environment) {
     for w in runtime.take_var_writes() {
         env.set_value(w.layer, w.key, w.value);
-    }
-}
-
-/// Build the `request` object exposed to scripts from a prepared request.
-fn request_info(
-    prepared: &crate::execute::PreparedRequest,
-    iteration: usize,
-    template_values: Vec<serde_json::Value>,
-) -> RequestInfo {
-    RequestInfo {
-        method: prepared.method.as_str().to_string(),
-        url: prepared.url.clone(),
-        headers: prepared
-            .headers
-            .iter()
-            .map(|h| (h.name.clone(), h.value.clone()))
-            .collect(),
-        body: prepared
-            .body
-            .as_ref()
-            .map(|b| String::from_utf8_lossy(b).into_owned()),
-        iteration,
-        template_values,
     }
 }
 

@@ -126,10 +126,18 @@ pub fn prepare_with(
     let no_auto_encode = req.has_tag(&DocTag::NoAutoEncoding);
     let url = build_url(&req.line.target, env, &headers, no_auto_encode)?;
 
+    // A `Host` that carries a scheme (`Host: https://example.com`) selected
+    // the scheme above; the header on the wire must be the bare authority.
+    for h in headers
+        .iter_mut()
+        .filter(|h| h.name.eq_ignore_ascii_case("Host"))
+    {
+        h.value = split_authority_scheme(&h.value, String::new()).1;
+    }
+
     // Body: substitute + trim/encode per spec 4.2.2 / 4.1.3, resolve file refs.
     let (body_bytes, multipart_boundary) = build_body(&req.body, env, &headers, resolver)?;
 
-    let _ = &mut headers; // headers are already final
     Ok(PreparedRequest {
         method,
         url,
@@ -237,7 +245,8 @@ fn build_url(
                 )
             })?;
             let host = substitute(host, env);
-            Ok(format!("http://{host}*"))
+            let (scheme, host) = split_authority_scheme(&host, "http".to_string());
+            Ok(format!("{scheme}://{host}*"))
         }
         RequestTarget::Origin {
             path,
@@ -252,8 +261,9 @@ fn build_url(
                 )
             })?;
             let host = substitute(host, env);
+            let (scheme, host) = split_authority_scheme(&host, "http".to_string());
             let path_enc = enc_path(substitute(path, env));
-            let mut url = format!("http://{host}{path_enc}");
+            let mut url = format!("{scheme}://{host}{path_enc}");
             if let Some(q) = query {
                 url.push('?');
                 url.push_str(&enc_query(substitute(q, env)));
@@ -276,14 +286,7 @@ fn build_url(
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_else(|| "http".to_string());
             let auth = substitute(authority, env);
-            // The JetBrains convention is to keep `scheme://host[:port]` in a
-            // single variable (`GET {{host}}/get`) so environments can switch
-            // schemes. A substituted authority that carries its own scheme
-            // therefore wins over the one parsed from the request line.
-            let (scheme, auth) = match auth.split_once("://") {
-                Some((s, rest)) if is_scheme(s) => (s.to_ascii_lowercase(), rest.to_string()),
-                _ => (scheme, auth),
-            };
+            let (scheme, auth) = split_authority_scheme(&auth, scheme);
             let mut url = format!("{scheme}://{auth}");
             if let Some(p) = path {
                 url.push_str(&enc_path(substitute(p, env)));
@@ -299,6 +302,21 @@ fn build_url(
             Ok(url)
         }
     }
+}
+
+/// Split an authority that carries its own scheme into `(scheme, authority)`.
+///
+/// The JetBrains convention is to keep `scheme://host[:port]` in a single
+/// variable (`GET {{host}}/get`, or `Host: {{host}}` for origin-form) so
+/// environments can switch schemes; a substituted authority that carries one
+/// therefore wins over `default_scheme`. Trailing slashes are dropped so
+/// `Host: https://example.com/` does not double the path separator.
+fn split_authority_scheme(authority: &str, default_scheme: String) -> (String, String) {
+    let (scheme, rest) = match authority.split_once("://") {
+        Some((s, rest)) if is_scheme(s) => (s.to_ascii_lowercase(), rest.to_string()),
+        _ => (default_scheme, authority.to_string()),
+    };
+    (scheme, rest.trim_end_matches('/').to_string())
 }
 
 /// RFC 3986 `scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`. Used to tell
@@ -348,8 +366,8 @@ fn build_body(
             if trimmed.is_empty() {
                 Ok((Some(Vec::new()), None))
             } else {
-                // spec 4.1.3: default encoding is UTF-8.
-                Ok((Some(trimmed.as_bytes().to_vec()), None))
+                // spec 4.1.3: the Content-Type charset decides, UTF-8 by default.
+                Ok((Some(encode_body(trimmed, &content_type)), None))
             }
         }
         Some(MessageBody::FileRef { path }) => {
@@ -363,6 +381,28 @@ fn build_body(
             Ok((Some(bytes), Some(boundary.clone())))
         }
     }
+}
+
+/// Encode an in-place request body the way spec 4.1.3 asks: with the charset
+/// named in `Content-Type` (`text/plain; charset=iso-8859-1`), as UTF-8 when
+/// no charset is declared or the label is not known. `content_type` is the
+/// lower-cased header value.
+fn encode_body(text: &str, content_type: &str) -> Vec<u8> {
+    if let Some(encoding) = charset_label(content_type)
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+    {
+        let (bytes, _, _) = encoding.encode(text);
+        return bytes.into_owned();
+    }
+    text.as_bytes().to_vec()
+}
+
+/// The `charset` parameter of a Content-Type value, if any.
+fn charset_label(content_type: &str) -> Option<&str> {
+    let idx = content_type.find("charset=")?;
+    let after = &content_type[idx + "charset=".len()..];
+    let end = after.find(';').unwrap_or(after.len());
+    Some(after[..end].trim().trim_matches('"'))
 }
 
 /// Format an `application/x-www-form-urlencoded` body (plan §7.5 G12).

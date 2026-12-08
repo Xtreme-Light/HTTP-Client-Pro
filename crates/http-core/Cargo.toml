@@ -22,6 +22,8 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 rand = { workspace = true }
 form_urlencoded = { workspace = true }
+# spec 4.1.3: request-body charset declared in Content-Type
+encoding_rs = { workspace = true }
 rquickjs = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 sha1 = { workspace = true, optional = true }

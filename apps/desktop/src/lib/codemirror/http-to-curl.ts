@@ -27,7 +27,10 @@ function substituteVars(text: string, resolveVar?: (name: string) => string | un
 }
 
 /** 将请求块转换为格式化的多行 curl 命令 */
-export function blockToCurl(block: Pick<Block, 'method' | 'target' | 'headers' | 'body'>, opts: HttpToCurlOptions = {}): string {
+export function blockToCurl(
+  block: Pick<Block, 'method' | 'target' | 'headers' | 'body'> & Partial<Pick<Block, 'bodyFileRef'>>,
+  opts: HttpToCurlOptions = {},
+): string {
   const { resolveVar } = opts;
   const lines: string[] = [];
 
@@ -39,7 +42,10 @@ export function blockToCurl(block: Pick<Block, 'method' | 'target' | 'headers' |
     lines.push(`-H ${shellQuote(`${h.name}: ${substituteVars(h.value, resolveVar)}`)}`);
   }
 
-  if (block.body) {
+  if (block.bodyFileRef) {
+    // `< ./file`：请求体来自文件，交给 curl 自己读
+    lines.push(`--data-binary ${shellQuote(`@${substituteVars(block.bodyFileRef, resolveVar)}`)}`);
+  } else if (block.body) {
     lines.push(`--data-raw ${shellQuote(substituteVars(block.body, resolveVar))}`);
   }
 

@@ -8,6 +8,7 @@
  */
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
+import { relocatePath } from '../lib/path';
 import type { DispatchResponse } from '../types/http';
 
 export type RunStatus = 'running' | 'done' | 'error';
@@ -256,6 +257,29 @@ export const useRequestsStore = defineStore('requests', () => {
     selectedRunId.value = runId;
   }
 
+  /**
+   * 文件在磁盘上被重命名 / 移动后调用 — 身份键与 filePath 跟随新路径，
+   * 否则同一请求下次执行会因身份键对不上而另起一条记录，历史被落单。
+   * oldPath 为目录时其下所有文件的请求一并改挂；未命名标签页转正同样走这里。
+   * 返回受影响的请求数。
+   */
+  function relocateFile(oldPath: string, newPath: string): number {
+    let changed = 0;
+    for (const entry of entries.value) {
+      if (!entry.filePath) continue;
+      const next = relocatePath(entry.filePath, oldPath, newPath);
+      if (next === null) continue;
+      // 身份键 = filePath + '::' + 块名；历史数据里两者不一致时只改 filePath，不猜身份键
+      if (entry.identityKey.startsWith(entry.filePath)) {
+        entry.identityKey = next + entry.identityKey.slice(entry.filePath.length);
+      }
+      entry.filePath = next;
+      changed++;
+    }
+    if (changed > 0) persist();
+    return changed;
+  }
+
   /** 保存「修改运行配置」 */
   function updateConfig(
     requestId: string,
@@ -330,6 +354,7 @@ export const useRequestsStore = defineStore('requests', () => {
     finishError,
     select,
     viewRun,
+    relocateFile,
     updateConfig,
     setNotice,
     load,

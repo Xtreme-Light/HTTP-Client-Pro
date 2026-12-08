@@ -2,11 +2,17 @@
 //!
 //! Endpoints:
 //! - `POST /execute` — body is a `.http` source for a single request;
-//!   returns a JSON `DispatchResponse`.
+//!   runs it end to end (pre-request script, response handler, `>>` / `<>`)
+//!   and returns the response plus the script's tests / logs / diagnostics
+//!   as JSON (`http_core::run::single_run_to_wire`).
 //! - `GET /sse/execute?src=<http-source>` — same as POST but streams the
 //!   response via Server-Sent Events for live UI updates.
 //! - `GET /openapi.json` — OpenAPI 3.1 spec.
 //! - `GET /docs/` — Swagger UI.
+//!
+//! `{{var}}` placeholders are substituted with the caller's variable table
+//! (the environment selected in the UI), passed as `X-Variables` on POST or
+//! `vars` in the SSE query string — both `base64url(JSON object)`.
 //!
 //! Auth: if `AppState.auth_token` is `Some`, every route requires
 //! `Authorization: Bearer <token>`.
@@ -19,9 +25,12 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::Router;
+use base64::Engine as _;
 use futures_util::stream::Stream;
+use http_core::env::Environment;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::convert::Infallible;
 
 /// Build the production axum router. The state is cloned cheaply into
@@ -62,35 +71,79 @@ fn require_auth(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
     }
 }
 
-/// `POST /execute` body: a `.http` source. We parse the FIRST request in
-/// the source — multi-request execution is a UI concern that uses the
-/// SSE endpoint for streaming progress.
+/// Decode the caller's variable table — the environment selected in the UI —
+/// from `base64url(JSON object of string → string)`. The encoding keeps the
+/// payload pure ASCII, so it is valid as an HTTP header and in a query string
+/// even when values contain non-ASCII text. Without a table the environment
+/// is empty and `{{var}}` placeholders stay verbatim.
+fn env_from_encoded(vars: Option<&str>) -> ApiResult<Environment> {
+    let mut env = Environment::new();
+    let Some(encoded) = vars.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(env);
+    };
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded.trim_end_matches('='))
+        .map_err(|e| ApiError::BadRequest(format!("invalid variables encoding: {e}")))?;
+    let map: HashMap<String, String> = serde_json::from_slice(&decoded)
+        .map_err(|e| ApiError::BadRequest(format!("invalid variables: {e}")))?;
+    for (key, value) in map {
+        env.set(key, value);
+    }
+    Ok(env)
+}
+
+/// Run the first request of a parsed `.http` source through the full
+/// pipeline (`http_core::run`): file references, pre-request script, every
+/// loop iteration, response handler, `>>` / `<>` output. Shared by
+/// `POST /execute` and the SSE endpoint.
+async fn run_first_request(
+    state: &AppState,
+    source: &str,
+    env: &Environment,
+) -> ApiResult<Vec<http_core::run::SingleRun>> {
+    let file = http_core::parser::parse_file(source).map_err(ApiError::Dispatch)?;
+    if file.requests.is_empty() {
+        return Err(ApiError::BadRequest(
+            "source contains no request".to_string(),
+        ));
+    }
+    let runs = http_core::run::run_single(
+        &file,
+        None,
+        env,
+        state.base_dir.as_deref(),
+        &state.dispatcher,
+        Some(&state.globals),
+    )
+    .await
+    .map_err(ApiError::Dispatch)?;
+    if runs.is_empty() {
+        return Err(ApiError::BadRequest(
+            http_core::run::EXITED_BEFORE_SEND.to_string(),
+        ));
+    }
+    Ok(runs)
+}
+
+/// `POST /execute` body: a `.http` source. We run the FIRST request in the
+/// source — multi-request execution is a UI concern that uses the SSE
+/// endpoint for streaming progress.
 async fn execute(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: String,
 ) -> ApiResult<axum::Json<serde_json::Value>> {
     require_auth(&state, &headers)?;
-    let file = http_core::parser::parse_file(&body).map_err(ApiError::Dispatch)?;
-    let req = file
-        .requests
-        .into_iter()
-        .next()
-        .ok_or_else(|| ApiError::BadRequest("source contains no request".to_string()))?;
-    let env = http_core::env::Environment::new();
-    let res = state
-        .dispatcher
-        .send(&req, &env, None)
-        .await
-        .map_err(ApiError::Dispatch)?;
+    let env = env_from_encoded(headers.get("x-variables").and_then(|h| h.to_str().ok()))?;
+    let runs = run_first_request(&state, &body, &env).await?;
     // Optional download directory for binary responses; defaults to
     // `.http-history` in the server CWD (see `response_to_wire`).
     let save_dir = headers
         .get("x-save-dir")
         .and_then(|h| h.to_str().ok())
         .map(std::path::Path::new);
-    Ok(axum::Json(http_core::dispatch::response_to_wire(
-        &res, save_dir,
+    Ok(axum::Json(http_core::run::single_run_to_wire(
+        &runs, save_dir,
     )))
 }
 
@@ -100,6 +153,10 @@ struct SseQuery {
     /// Optional download directory for binary responses.
     #[serde(default)]
     save_dir: Option<String>,
+    /// Optional variable table (`base64url(JSON)`) — same payload as the
+    /// `X-Variables` header on `POST /execute`.
+    #[serde(default)]
+    vars: Option<String>,
 }
 
 /// `GET /sse/execute?src=<http-source>` — stream execution as SSE events.
@@ -114,26 +171,22 @@ async fn execute_via_sse(
     Query(query): Query<SseQuery>,
 ) -> ApiResult<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
     require_auth(&state, &headers)?;
-    let file = http_core::parser::parse_file(&query.src).map_err(ApiError::Dispatch)?;
-    let req = file
-        .requests
-        .into_iter()
-        .next()
-        .ok_or_else(|| ApiError::BadRequest("source contains no request".to_string()))?;
+    let env = env_from_encoded(query.vars.as_deref())?;
+    let src = query.src.clone();
 
     // Execute inside the stream so the SSE handler returns immediately
     // and pushes events as they happen. For now, a single `done` event
-    // wraps the DispatchResponse JSON. A future revision can push
+    // wraps the result JSON (the response plus the script's tests / logs
+    // / diagnostics, and every loop iteration). A future revision can push
     // `preparing` / `dispatching` / `done` events when the dispatcher
     // learns to surface intermediate progress.
     let stream = async_stream::stream! {
-        let env = http_core::env::Environment::new();
         let save_dir = query.save_dir.as_deref().map(std::path::Path::new);
-        match state.dispatcher.send(&req, &env, None).await {
-            Ok(res) => {
+        match run_first_request(&state, &src, &env).await {
+            Ok(runs) => {
                 yield Ok(Event::default()
                     .event("done")
-                    .json_data(http_core::dispatch::response_to_wire(&res, save_dir))
+                    .json_data(http_core::run::single_run_to_wire(&runs, save_dir))
                     .expect("json_data serializable"));
             }
             Err(e) => {
@@ -222,7 +275,23 @@ pub fn openapi_spec() -> serde_json::Value {
             "/execute": {
                 "post": {
                     "summary": "Execute a single .http request",
-                    "description": "Body is a `.http` source for one request. Returns the captured DispatchResponse as JSON.",
+                    "description": "Body is a `.http` source for one request. It runs end to end: `< file` bodies, the pre-request script, JSONPath loop iterations, the response handler (`client.test` / `client.log` / assertion failures) and `>>` / `<>` outputs. Returns the response as JSON (`status`, `headers`, `body`, …) plus `header_list`, `request`, `script` (`tests` / `logs` / `diagnostics`), `files_written` and, for loops, `iterations`. `{{var}}` placeholders are substituted with the variables sent in the `X-Variables` header. `client.global` is shared by all requests sent to this server.",
+                    "parameters": [
+                        {
+                            "name": "X-Variables",
+                            "in": "header",
+                            "required": false,
+                            "description": "Variable table for `{{var}}` substitution: base64url(JSON object of string → string), no padding. Omit for an empty environment (placeholders stay verbatim).",
+                            "schema": { "type": "string" }
+                        },
+                        {
+                            "name": "X-Save-Dir",
+                            "in": "header",
+                            "required": false,
+                            "description": "Directory where binary (download) responses are saved. Defaults to `.http-history` in the server CWD.",
+                            "schema": { "type": "string" }
+                        }
+                    ],
                     "requestBody": {
                         "required": true,
                         "content": {
@@ -253,6 +322,13 @@ pub fn openapi_spec() -> serde_json::Value {
                             "name": "src",
                             "in": "query",
                             "required": true,
+                            "schema": { "type": "string" }
+                        },
+                        {
+                            "name": "vars",
+                            "in": "query",
+                            "required": false,
+                            "description": "Variable table for `{{var}}` substitution: base64url(JSON object of string → string), no padding — same payload as `X-Variables` on `POST /execute`.",
                             "schema": { "type": "string" }
                         }
                     ],
@@ -295,4 +371,52 @@ pub fn openapi_spec() -> serde_json::Value {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    /// 与前端 `encodeVariables` 相同的编码：base64url(JSON)，无填充
+    fn encode(vars: serde_json::Value) -> String {
+        URL_SAFE_NO_PAD.encode(vars.to_string())
+    }
+
+    #[test]
+    fn variables_build_the_substitution_environment() {
+        let env = env_from_encoded(Some(&encode(json!({
+            "host": "https://api.example.com",
+            "token": "s3cret"
+        }))))
+        .unwrap();
+
+        assert_eq!(
+            http_core::env::substitute("{{host}}/x {{token}} {{missing}}", &env),
+            "https://api.example.com/x s3cret {{missing}}"
+        );
+    }
+
+    #[test]
+    fn non_ascii_variable_values_survive_the_round_trip() {
+        let env = env_from_encoded(Some(&encode(json!({ "name": "张三 🚀" })))).unwrap();
+        assert_eq!(env.get("name").as_deref(), Some("张三 🚀"));
+    }
+
+    #[test]
+    fn missing_or_empty_variables_yield_an_empty_environment() {
+        for vars in [None, Some(""), Some("   ")] {
+            let env = env_from_encoded(vars).unwrap();
+            assert_eq!(http_core::env::substitute("{{host}}/x", &env), "{{host}}/x");
+        }
+    }
+
+    #[test]
+    fn malformed_variables_are_a_bad_request_not_a_500() {
+        // 不是 base64url
+        assert!(env_from_encoded(Some("not base64!!")).is_err());
+        // 不是「字符串 → 字符串」的对象
+        assert!(env_from_encoded(Some(&encode(json!([1, 2])))).is_err());
+        assert!(env_from_encoded(Some(&encode(json!({ "k": 1 })))).is_err());
+    }
 }

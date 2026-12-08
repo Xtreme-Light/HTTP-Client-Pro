@@ -121,6 +121,12 @@ export const DYNAMIC_VARIABLES: Array<{ label: string; detail: string; apply?: s
   { label: '$isoTimestamp', detail: 'ISO-8601 时间戳' },
   { label: '$randomInt', detail: '0~999 随机整数' },
   { label: '$random.integer', detail: '指定区间随机整数', apply: '$random.integer(0,100)' },
+  { label: '$random.float', detail: '指定区间随机浮点数', apply: '$random.float(0,100)' },
+  { label: '$random.alphabetic', detail: '指定长度随机字母', apply: '$random.alphabetic(8)' },
+  { label: '$random.alphanumeric', detail: '指定长度随机字母 / 数字 / 下划线', apply: '$random.alphanumeric(8)' },
+  { label: '$random.hexadecimal', detail: '指定长度随机十六进制串', apply: '$random.hexadecimal(12)' },
+  { label: '$random.email', detail: '随机邮箱地址' },
+  { label: '$env', detail: '系统环境变量', apply: '$env.' },
   { label: '$projectRoot', detail: '工程根目录' },
   { label: '$historyFolder', detail: '历史响应落盘目录' },
 ];

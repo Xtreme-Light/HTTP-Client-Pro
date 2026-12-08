@@ -102,11 +102,17 @@ function prettyBody(body: string, contentType: string): string {
 }
 
 /**
- * 渲染 Console 文本。结构：
+ * 响应头列表：优先用保持线序与重复项的 `header_list`，旧记录只有 `headers` 对象。
+ */
+function headerEntries(res: DispatchResponse): [string, string][] {
+  if (Array.isArray(res.header_list)) return res.header_list;
+  return Object.entries(res.headers ?? {});
+}
+
+/**
+ * 渲染一次响应：状态行 + 完整响应头 + body/落盘提示 + 摘要 + 脚本结果。
  *
  * ```
- * METHOD target
- *
  * HTTP/1.1 200 OK
  * header: value
  * …
@@ -114,24 +120,28 @@ function prettyBody(body: string, contentType: string): string {
  * <body 或 "Response file saved.\n> name">
  *
  * Response code: 200 (OK); Time: …; Content length: …
+ * Test passed: …
+ * Test failed: … — message
+ * Script output:
+ * …
+ * Script error: …
+ * File written: …
  * ```
  */
-export function formatConsole(input: ConsoleInput): string {
-  const lines: string[] = [`${input.method} ${input.target}`, ''];
-  const res = input.response;
-  if (!res) return lines.join('\n');
+function renderResponse(res: DispatchResponse): string[] {
+  const lines: string[] = [];
 
   const version = res.http_version || 'HTTP/1.1';
   const reason = reasonPhrase(res.status);
   lines.push(`${version} ${res.status}${reason ? ` ${reason}` : ''}`);
 
-  const headers = res.headers ?? {};
-  for (const [name, value] of Object.entries(headers)) {
+  const entries = headerEntries(res);
+  for (const [name, value] of entries) {
     lines.push(`${name}: ${value}`);
   }
   lines.push('');
 
-  const contentType = header(headers, 'content-type');
+  const contentType = entries.find(([name]) => name.toLowerCase() === 'content-type')?.[1] ?? '';
   if (res.binary) {
     if (res.saved_path == null && res.save_error) {
       lines.push('Failed to save response file.');
@@ -152,6 +162,50 @@ export function formatConsole(input: ConsoleInput): string {
       `Time: ${formatElapsed(res.elapsed_ms)}; ` +
       `Content length: ${formatContentLength(contentLength)}`,
   );
+
+  // 响应处理脚本（`> {% … %}`）的产出
+  const script = res.script;
+  if (script) {
+    for (const t of script.tests ?? []) {
+      lines.push(
+        t.passed
+          ? `Test passed: ${t.name}`
+          : `Test failed: ${t.name}${t.message ? ` — ${t.message}` : ''}`,
+      );
+    }
+    if (script.logs && script.logs.length > 0) {
+      lines.push('Script output:');
+      lines.push(...script.logs);
+    }
+    for (const diagnostic of script.diagnostics ?? []) {
+      lines.push(`Script error: ${diagnostic}`);
+    }
+  }
+  for (const file of res.files_written ?? []) {
+    lines.push(`File written: ${file}`);
+  }
+  return lines;
+}
+
+/**
+ * 渲染 Console 文本：请求行，然后是每一次响应。
+ *
+ * 循环请求（JSONPath）先列出更早的各次迭代，最后是顶层那次（最近一次）。
+ */
+export function formatConsole(input: ConsoleInput): string {
+  const res = input.response;
+  const lines: string[] = [`${input.method} ${input.target}`, ''];
+  if (!res) return lines.join('\n');
+
+  const earlier = res.iterations ?? [];
+  const total = earlier.length + 1;
+  earlier.forEach((iteration, i) => {
+    lines.push(`── iteration ${i + 1}/${total} ──`);
+    lines.push(...renderResponse(iteration));
+    lines.push('');
+  });
+  if (earlier.length > 0) lines.push(`── iteration ${total}/${total} ──`);
+  lines.push(...renderResponse(res));
 
   return lines.join('\n');
 }

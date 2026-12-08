@@ -131,15 +131,80 @@ function stripNewlines(s: string): string {
   return s.replace(/[\r\n]+/g, '').trim();
 }
 
+/** `-F` 的一个表单字段 */
+interface FormPart {
+  name: string;
+  /** 字面量字段值（`name=value`） */
+  value?: string;
+  /** `name=@file` — 作为文件上传（带 filename） */
+  file?: string;
+  /** 上传文件名；缺省用文件路径的最后一段 */
+  filename?: string;
+  /** 文件部分的 Content-Type（`;type=…`） */
+  type?: string;
+  /** `name=<file` — 文件内容作为普通字段值，不带 filename */
+  contentsFromFile?: boolean;
+}
+
 interface ParsedCurl {
   url: string;
   method?: string;
   headers: string[];
   bodyParts: string[];
+  /** `@file` 形式的数据段（只有一个数据段时转成 `< file`） */
+  dataFiles: string[];
+  formParts: FormPart[];
+}
+
+/**
+ * 解析一个 `-F` 参数值：`name=value`、`name=@file`、`name=<file`，
+ * 文件部分可带 `;type=…` / `;filename=…`。
+ */
+function parseFormValue(spec: string): FormPart | null {
+  const eq = spec.indexOf('=');
+  if (eq <= 0) return null;
+  const part: FormPart = { name: spec.slice(0, eq) };
+  let rest = spec.slice(eq + 1);
+  const stripQuotes = (v: string) => v.replace(/^"(.*)"$/s, '$1');
+  if (rest.startsWith('@') || rest.startsWith('<')) {
+    part.contentsFromFile = rest.startsWith('<');
+    rest = rest.slice(1);
+    const [path, ...directives] = rest.split(';');
+    for (const directive of directives) {
+      const [key, ...value] = directive.split('=');
+      if (key.toLowerCase() === 'type') part.type = value.join('=');
+      else if (key.toLowerCase() === 'filename') part.filename = value.join('=');
+    }
+    part.file = path;
+    if (!part.contentsFromFile && !part.filename) {
+      part.filename = path.split(/[\\/]/).pop() || path;
+    }
+  } else {
+    // 字面量值里的 `;` 是内容的一部分，不当指令解析
+    part.value = stripQuotes(rest);
+  }
+  return part;
+}
+
+/** 生成的 multipart 请求体的 boundary */
+const FORM_BOUNDARY = 'WebAppBoundary';
+
+/** 把 `-F` 字段渲染成 .http 的 multipart 请求体（规范 3.2.3.1） */
+function renderFormBody(parts: FormPart[]): string[] {
+  const lines: string[] = [];
+  for (const part of parts) {
+    const disposition = ['form-data', `name="${part.name}"`];
+    if (!part.contentsFromFile && part.filename) disposition.push(`filename="${part.filename}"`);
+    lines.push(`--${FORM_BOUNDARY}`, `Content-Disposition: ${disposition.join('; ')}`);
+    if (part.type) lines.push(`Content-Type: ${part.type}`);
+    lines.push('', part.value ?? `< ${part.file}`);
+  }
+  lines.push(`--${FORM_BOUNDARY}--`);
+  return lines;
 }
 
 function parseCurl(tokens: string[]): ParsedCurl {
-  const parsed: ParsedCurl = { url: '', headers: [], bodyParts: [] };
+  const parsed: ParsedCurl = { url: '', headers: [], bodyParts: [], dataFiles: [], formParts: [] };
   let cookie = '';
   let user = '';
 
@@ -163,8 +228,17 @@ function parseCurl(tokens: string[]): ParsedCurl {
     } else if (tok === '-u' || tok === '--user') {
       user = stripNewlines(nextValue());
     } else if (DATA_OPTIONS.has(tok)) {
-      // body 允许保留换行（spec 消息体可为多行）
-      parsed.bodyParts.push(nextValue());
+      const value = nextValue();
+      // curl 语义：`@file` 从文件读取请求体（`@-` 是标准输入，不是文件）
+      if (value.startsWith('@') && value.length > 1 && value !== '@-') {
+        parsed.dataFiles.push(value.slice(1));
+      } else {
+        // body 允许保留换行（spec 消息体可为多行）
+        parsed.bodyParts.push(value);
+      }
+    } else if (tok === '-F' || tok === '--form') {
+      const part = parseFormValue(nextValue());
+      if (part) parsed.formParts.push(part);
     } else if (tok === '-I' || tok === '--head') {
       parsed.method ??= 'HEAD';
     } else if (OPTIONS_WITH_VALUE.has(tok)) {
@@ -201,7 +275,7 @@ function parseCurl(tokens: string[]): ParsedCurl {
  * Header: value
  * ...
  * <空行（仅有 body 时）>
- * <body>
+ * <body | `< file` | multipart/form-data（来自 -F）>
  * ```
  */
 export function curlToHttp(text: string): string {
@@ -220,12 +294,31 @@ export function curlToHttp(text: string): string {
   const parsed = parseCurl(tokens);
   if (!parsed.url) return comment; // 无法提取 URL — 仅保留注释
 
-  const method = parsed.method ?? (parsed.bodyParts.length > 0 ? 'POST' : 'GET');
-  const lines: string[] = [comment, '', `${method} ${parsed.url}`, ...parsed.headers];
-  if (parsed.bodyParts.length > 0) {
+  const hasBody = parsed.formParts.length > 0 || parsed.bodyParts.length > 0 || parsed.dataFiles.length > 0;
+  const method = parsed.method ?? (hasBody ? 'POST' : 'GET');
+  const lines: string[] = [comment, ''];
+
+  if (parsed.formParts.length > 0) {
+    // -F：multipart/form-data，boundary 由这里决定（curl 也是运行时生成的）
+    const headers = parsed.headers.filter((h) => !/^content-type\s*:/i.test(h));
+    lines.push(
+      `${method} ${parsed.url}`,
+      ...headers,
+      `Content-Type: multipart/form-data; boundary=${FORM_BOUNDARY}`,
+      '',
+      ...renderFormBody(parsed.formParts),
+    );
+    return lines.join('\n');
+  }
+
+  lines.push(`${method} ${parsed.url}`, ...parsed.headers);
+  // 只有一个数据段且来自文件 → 规范 3.2.3 的 `< file`
+  if (parsed.dataFiles.length === 1 && parsed.bodyParts.length === 0) {
+    lines.push('', `< ${parsed.dataFiles[0]}`);
+  } else if (parsed.bodyParts.length > 0 || parsed.dataFiles.length > 0) {
     lines.push('');
-    // curl 语义：多个 -d 以 & 连接
-    lines.push(parsed.bodyParts.join('&'));
+    // curl 语义：多个 -d 以 & 连接（与文件混合时无法用 `< file` 表达，保留原样）
+    lines.push([...parsed.bodyParts, ...parsed.dataFiles.map((f) => `@${f}`)].join('&'));
   }
   return lines.join('\n');
 }

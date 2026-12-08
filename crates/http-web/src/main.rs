@@ -3,6 +3,8 @@
 //! Reads configuration from env vars:
 //! - `HTTP_WEB_ADDR` — bind address (default `0.0.0.0:8080`)
 //! - `HTTP_WEB_TOKEN` — optional bearer token for auth; if unset, no auth
+//! - `HTTP_WEB_BASE_DIR` — directory that `< file`, `> file.js`, `>>` and
+//!   `<>` paths are relative to; defaults to the working directory
 //!
 //! Health check: `GET /healthz` (no auth required).
 
@@ -25,6 +27,12 @@ async fn main() -> ExitCode {
         if !token.is_empty() {
             tracing::info!("auth enabled (token from HTTP_WEB_TOKEN)");
             builder = builder.with_token(token);
+        }
+    }
+    if let Ok(dir) = std::env::var("HTTP_WEB_BASE_DIR") {
+        if !dir.is_empty() {
+            tracing::info!("base dir for file refs and scripts: {dir}");
+            builder = builder.with_base_dir(dir);
         }
     }
     let server: Server = builder.build();

@@ -15,6 +15,7 @@ use http_core::dispatch::{DispatchResponse, Dispatcher};
 use http_core::env::Environment;
 use http_core::model::Request;
 use http_core::parser::parse_file;
+use http_core::run::{GlobalStore, SingleRun, EXITED_BEFORE_SEND};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
@@ -71,15 +72,39 @@ pub fn list_requests(src: &str) -> Result<Vec<RequestSummary>, ToolError> {
     Ok(summaries)
 }
 
+/// Headers that make the receiving server execute the request with another
+/// method than the one on the request line (honoured by many frameworks).
+const METHOD_OVERRIDE_HEADERS: [&str; 3] = [
+    "x-http-method-override",
+    "x-method-override",
+    "x-http-method",
+];
+
+fn method_override_header(headers: &[http_core::model::HeaderField]) -> Option<&str> {
+    headers
+        .iter()
+        .find(|h| METHOD_OVERRIDE_HEADERS.contains(&h.name.to_ascii_lowercase().as_str()))
+        .map(|h| h.name.as_str())
+}
+
 /// Execute a single request selected by name (matching `### name`) or
-/// 1-based index. The `tier` controls which HTTP methods may be executed.
-pub async fn run_request(
+/// 1-based index, through the full pipeline: pre-request script, every loop
+/// iteration, response handler (`client.test` / `client.log` / assertion
+/// failures) and the `>>` / `<>` outputs. `tier` controls which HTTP methods
+/// may be executed and is checked before any script runs.
+///
+/// `globals` is the session-wide `client.global` store: values a handler sets
+/// are visible to the requests run afterwards through the same store. Requests
+/// sent through the same `dispatcher` share its cookie jar.
+pub async fn run_request_with_session(
     src: &str,
     selection: Option<&str>,
     tier: PermissionTier,
     env: &Environment,
     base_dir: Option<&Path>,
-) -> Result<DispatchResponse, ToolError> {
+    globals: Option<&GlobalStore>,
+    dispatcher: &Dispatcher,
+) -> Result<Vec<SingleRun>, ToolError> {
     let file = parse_file(src).map_err(|e| ToolError::Parse(e.to_string()))?;
     let req = select_request(&file.requests, selection)?;
     if !tier.allows(&req.line.method) {
@@ -88,11 +113,102 @@ pub async fn run_request(
             tier,
         });
     }
-    let dispatcher = Dispatcher::new();
-    dispatcher
-        .send(req, env, base_dir)
+    // For servers that honour method-override headers a `GET` carrying one is
+    // not the side-effect-free request the `SafeWrite` tier promises.
+    if tier == PermissionTier::SafeWrite {
+        if let Some(name) = method_override_header(&req.headers) {
+            return Err(ToolError::Permission {
+                method: format!("{} with a `{name}` header", req.line.method),
+                tier,
+            });
+        }
+    }
+    http_core::run::run_request(&file, req, env, base_dir, dispatcher, globals)
         .await
         .map_err(|e| ToolError::Dispatch(e.to_string()))
+}
+
+/// Like [`run_request_with_session`] without a session (`client.global` does
+/// not outlive the call), returning the response of the last iteration.
+pub async fn run_request(
+    src: &str,
+    selection: Option<&str>,
+    tier: PermissionTier,
+    env: &Environment,
+    base_dir: Option<&Path>,
+) -> Result<DispatchResponse, ToolError> {
+    let dispatcher = Dispatcher::new();
+    let mut runs =
+        run_request_with_session(src, selection, tier, env, base_dir, None, &dispatcher).await?;
+    match runs.pop() {
+        Some(last) => Ok(last.response),
+        None => Err(ToolError::Dispatch(EXITED_BEFORE_SEND.to_string())),
+    }
+}
+
+/// Render executed iterations as the text an MCP client shows: status,
+/// headers and body of each iteration, followed by the handler's tests,
+/// logs, errors and the files it wrote.
+pub fn format_runs(runs: &[SingleRun]) -> String {
+    let mut out = String::new();
+    for (position, run) in runs.iter().enumerate() {
+        if runs.len() > 1 {
+            out.push_str(&format!(
+                "=== Iteration {} of {} ===\n",
+                position + 1,
+                runs.len()
+            ));
+        }
+        let body = String::from_utf8_lossy(&run.response.body);
+        out.push_str(&format!(
+            "Status: {}\nURL: {}\nElapsed: {} ms\n",
+            run.response.status,
+            run.response.url,
+            run.response.elapsed.as_millis()
+        ));
+        if !run.response.headers.is_empty() {
+            out.push_str("Headers:\n");
+            for (name, value) in &run.response.headers {
+                out.push_str(&format!("{name}: {value}\n"));
+            }
+        }
+        if !body.is_empty() {
+            out.push_str(&format!("\nBody:\n{body}\n"));
+        }
+        if !run.tests.is_empty() {
+            out.push_str("\nTests:\n");
+            for test in &run.tests {
+                if test.passed {
+                    out.push_str(&format!("PASS {}\n", test.name));
+                } else {
+                    out.push_str(&format!(
+                        "FAIL {}: {}\n",
+                        test.name,
+                        test.message.clone().unwrap_or_default()
+                    ));
+                }
+            }
+        }
+        if !run.logs.is_empty() {
+            out.push_str("\nScript output:\n");
+            for line in &run.logs {
+                out.push_str(&format!("{line}\n"));
+            }
+        }
+        if !run.diagnostics.is_empty() {
+            out.push_str("\nScript errors:\n");
+            for diag in &run.diagnostics {
+                out.push_str(&format!("- {}\n", diag.message));
+            }
+        }
+        if !run.files_written.is_empty() {
+            out.push_str("\nFiles written:\n");
+            for path in &run.files_written {
+                out.push_str(&format!("- {}\n", path.display()));
+            }
+        }
+    }
+    out
 }
 
 /// Select a request by name (matching `### name`) or 1-based numeric index.
@@ -347,6 +463,160 @@ mod tests {
         .expect("exec");
         assert_eq!(res.status, 200);
         login_mock.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn run_request_get_with_method_override_blocked_under_safe_write() {
+        // 回归：权限只看请求行的方法，带 `X-HTTP-Method-Override` 的 GET
+        // 在服务端会变成 DELETE —— `SafeWrite` 的“无副作用”承诺被绕过。
+        let upstream = MockServer::start();
+        let m = upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/api/items");
+            then.status(200);
+        });
+        let src = format!(
+            "GET {}\nX-HTTP-Method-Override: DELETE\n",
+            upstream.url("/api/items")
+        );
+        let env = Environment::new();
+        let err = run_request(&src, None, PermissionTier::SafeWrite, &env, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Permission { .. }), "{err:?}");
+        m.assert_hits(0);
+    }
+
+    #[tokio::test]
+    async fn run_request_get_with_method_override_allowed_under_high_risk() {
+        let upstream = MockServer::start();
+        let m = upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/api/items")
+                .header("X-HTTP-Method-Override", "DELETE");
+            then.status(200);
+        });
+        let src = format!(
+            "GET {}\nX-HTTP-Method-Override: DELETE\n",
+            upstream.url("/api/items")
+        );
+        let env = Environment::new();
+        let res = run_request(&src, None, PermissionTier::HighRiskWrite, &env, None)
+            .await
+            .expect("exec");
+        assert_eq!(res.status, 200);
+        m.assert_hits(1);
+    }
+
+    #[test]
+    fn format_runs_lists_tests_logs_errors_and_files() {
+        let run = SingleRun {
+            index: 0,
+            response: DispatchResponse {
+                status: 200,
+                headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
+                body: b"hello".to_vec(),
+                elapsed: std::time::Duration::from_millis(7),
+                url: "http://example.com/".to_string(),
+                http_version: "HTTP/1.1".to_string(),
+            },
+            request: Default::default(),
+            tests: vec![
+                http_core::run::TestResult {
+                    name: "ok".to_string(),
+                    passed: true,
+                    message: None,
+                },
+                http_core::run::TestResult {
+                    name: "bad".to_string(),
+                    passed: false,
+                    message: Some("boom".to_string()),
+                },
+            ],
+            logs: vec!["a log".to_string()],
+            diagnostics: vec![http_core::error::Diagnostic {
+                kind: http_core::error::ErrorKind::Handler,
+                span: http_core::error::Span::new(0, 0),
+                message: "script error: ReferenceError: nope".to_string(),
+            }],
+            files_written: vec![PathBuf::from("/tmp/out.json")],
+            exit_requested: false,
+        };
+
+        let text = format_runs(&[run.clone(), run.clone()]);
+
+        assert!(text.starts_with("=== Iteration 1 of 2 ===\n"), "{text}");
+        assert!(text.contains("Status: 200\nURL: http://example.com/\nElapsed: 7 ms\n"));
+        assert!(text.contains("Headers:\nContent-Type: text/plain\n"));
+        assert!(text.contains("\nBody:\nhello\n"));
+        assert!(text.contains("Tests:\nPASS ok\nFAIL bad: boom\n"));
+        assert!(text.contains("Script output:\na log\n"));
+        assert!(text.contains("Script errors:\n- script error: ReferenceError: nope\n"));
+        assert!(text.contains("Files written:\n- /tmp/out.json\n"));
+
+        // 单次迭代不加迭代标题
+        assert!(!format_runs(&[run]).contains("Iteration"), "{text}");
+        assert_eq!(format_runs(&[]), "");
+    }
+
+    #[tokio::test]
+    async fn run_request_with_session_runs_scripts_and_the_plain_call_keeps_its_shape() {
+        let upstream = MockServer::start();
+        upstream.mock(|when, then| {
+            when.method(httpmock::Method::GET).path("/api/items");
+            then.status(200);
+        });
+        let src = format!(
+            "GET {}\n\n> {{% client.test(\"ok\", function() {{ client.assert(response.status === 200) }}); %}}\n",
+            upstream.url("/api/items")
+        );
+        let env = Environment::new();
+        let session = http_core::run::GlobalStore::new();
+
+        let runs = run_request_with_session(
+            &src,
+            None,
+            PermissionTier::SafeWrite,
+            &env,
+            None,
+            Some(&session),
+            &Dispatcher::new(),
+        )
+        .await
+        .expect("exec");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].tests.len(), 1);
+        assert!(runs[0].tests[0].passed);
+
+        // 旧签名仍然返回最后一次迭代的响应
+        let res = run_request(&src, None, PermissionTier::SafeWrite, &env, None)
+            .await
+            .expect("exec");
+        assert_eq!(res.status, 200);
+    }
+
+    #[tokio::test]
+    async fn method_override_check_runs_before_any_script() {
+        // 权限检查发生在执行之前：被拒绝的请求连前置脚本都不跑
+        let upstream = MockServer::start();
+        let src = format!(
+            "< {{% client.global.set(\"ran\", \"yes\"); %}}\nGET {}\nX-HTTP-Method-Override: DELETE\n",
+            upstream.url("/api/items")
+        );
+        let env = Environment::new();
+        let session = http_core::run::GlobalStore::new();
+        let err = run_request_with_session(
+            &src,
+            None,
+            PermissionTier::SafeWrite,
+            &env,
+            None,
+            Some(&session),
+            &Dispatcher::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ToolError::Permission { .. }));
+        assert!(session.snapshot().is_empty());
     }
 
     #[test]

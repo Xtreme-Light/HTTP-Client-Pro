@@ -55,6 +55,28 @@ function statusClass(s: number): string {
   return 'status-5xx';
 }
 
+/** 一次运行里响应脚本（`> {% … %}`）的 `client.test` 结果 — 没有测试时为 null */
+function testSummary(run: RunRecord | undefined): { passed: number; failed: number } | null {
+  const tests = run?.response?.script?.tests;
+  if (!tests || tests.length === 0) return null;
+  const failed = tests.filter((t) => !t.passed).length;
+  return { passed: tests.length - failed, failed };
+}
+
+/** requestId → 最近一次运行的测试结果（没有测试的请求不在表里） */
+const testSummaries = computed(() => {
+  const out = new Map<string, { passed: number; failed: number }>();
+  for (const entry of entries.value) {
+    const summary = testSummary(entry.runs[0]);
+    if (summary) out.set(entry.requestId, summary);
+  }
+  return out;
+});
+
+function testTitle(summary: { passed: number; failed: number }): string {
+  return `响应脚本测试：${summary.passed} 个通过，${summary.failed} 个失败`;
+}
+
 function methodClass(m: string): string {
   if (['GET', 'HEAD', 'OPTIONS'].includes(m)) return 'method-safe';
   if (['POST', 'PUT', 'PATCH'].includes(m)) return 'method-write';
@@ -144,6 +166,16 @@ function onClear() {
           <span v-else class="status-chip status-err">&#10005;</span>
 
           <span :class="['method-chip', methodClass(entry.method)]">{{ entry.method }}</span>
+
+          <!-- 响应脚本里的 client.test 结果：全部通过显示 ✓，有失败显示 ✕ -->
+          <span
+            v-if="testSummaries.get(entry.requestId)"
+            :class="['test-chip', { failed: testSummaries.get(entry.requestId)!.failed > 0 }]"
+            :title="testTitle(testSummaries.get(entry.requestId)!)"
+          >
+            <template v-if="testSummaries.get(entry.requestId)!.failed > 0">&#10005; {{ testSummaries.get(entry.requestId)!.failed }}</template>
+            <template v-else>&#10003; {{ testSummaries.get(entry.requestId)!.passed }}</template>
+          </span>
 
           <span class="item-text">
             <span class="item-name">{{ displayName(entry) }}</span>
@@ -455,6 +487,15 @@ function onClear() {
 .status-4xx { background: var(--chip-warn-bg); color: var(--chip-warn-fg); }
 .status-5xx { background: var(--chip-danger-bg); color: var(--chip-danger-fg); }
 .status-err { background: var(--chip-danger-bg); color: var(--chip-danger-fg); }
+
+.test-chip {
+  flex: none;
+  font-size: calc(10px * var(--font-scale, 1));
+  font-weight: 700;
+  color: var(--chip-safe-fg);
+}
+
+.test-chip.failed { color: var(--chip-danger-fg); }
 
 /* ---- spinner ---- */
 .spinner {

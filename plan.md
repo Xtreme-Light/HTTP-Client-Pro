@@ -83,41 +83,47 @@
 http_client_pro/
 ├── Cargo.toml                  # Rust workspace 根
 ├── package.json                # 根 JS 包（dev/build/lint/test 脚本）
-├── pnpm-workspace.yaml         # packages/* 工作区
+├── pnpm-workspace.yaml         # 工作区（apps/*、packages/*）
 ├── spec.md                      # 规范（已存在）
 ├── plan.md                      # 本文件
-├── src-tauri/                   # Tauri 桌面壳（crate `http_client`）
+├── Dockerfile                  # Web 端镜像草稿（当前不可构建，见第 7 章注）
+├── .github/workflows/          # CI：桌面打包 + Release 发版
+├── example/                    # 官方示例 fixtures（Phase 7，端点已换 httpbin）
 ├── crates/
-│   ├── http-core/              # 共享核心：parser + executor + JS 引擎 + 环境
+│   ├── http-core/              # 共享核心：parser + executor + JS 引擎 + 环境 + runner
 │   │   ├── src/
 │   │   │   ├── lib.rs
-│   │   │   ├── lexer/          # 第 2 章：base symbols、line terminators、whitespace、comments、separators
-│   │   │   ├── parser/         # 第 3 章：requests-file、request、request-line、target、headers、body、multipart、response-handler、response-ref、env-variable
-│   │   │   ├── model/         # AST / IR：RequestsFile、Request、RequestTarget、Headers、MessageBody、MultipartField、ResponseHandler、ResponseRef
-│   │   │   ├── execute/       # 第 4 章：encoding、whitespace trimming、variable substitution、multipart、dispatch
-│   │   │   ├── env/           # 环境变量解析与替换
-│   │   │   ├── handler/      # 响应脚本引擎（rquickjs）：client.global.set/get、response.body/status/headers、assert
-│   │   │   ├── config.rs      # 连接/环境配置（加密存储）
+│   │   │   ├── lexer.rs        # 第 2 章：base symbols、line terminators、whitespace、comments、separators
+│   │   │   ├── parser.rs       # 第 3 章：requests-file、request、request-line、target、headers、body、multipart、response-handler、response-ref、env-variable
+│   │   │   ├── model.rs        # AST / IR：RequestsFile、Request、RequestTarget、Headers、MessageBody、MultipartField、ResponseHandler、ResponseRef
+│   │   │   ├── execute.rs      # 第 4 章：encoding、whitespace trimming、variable substitution、multipart、迭代展开
+│   │   │   ├── dispatch.rs     # reqwest 发送 + 响应捕获 + 差异化 client（redirect/cookie/timeout/版本）
+│   │   │   ├── env.rs          # 环境变量（分层 Scope + env 文件 + 优先级）
+│   │   │   ├── dynamic.rs      # 动态变量 $uuid / $timestamp / $random.* / $historyFolder / $projectRoot
+│   │   │   ├── jsonpath.rs     # 最小 JSONPath 求值器
+│   │   │   ├── handler.rs      # 响应/前置脚本引擎（rquickjs）：client.*、response.*、request.*、crypto
+│   │   │   ├── runner.rs       # 全文件顺序执行 + 测试汇总（FileReport）
 │   │   │   └── error.rs
-│   │   └── tests/             # 文法用例 + 快照（insta）
-│   ├── http-web/              # axum Docker/Web 后端（routes/、sse、auth、state）
-│   ├── http-mcp/             # rmcp MCP server（server、session、backend、transport）
-│   └── http-cli/            # 薄 CLI 二进制
+│   │   └── tests/              # httpmock 离线用例 + insta 快照 + 公网 smoke（#[ignore]）
+│   ├── http-web/               # axum Web 后端（routes / state / error / main）
+│   ├── http-mcp/               # rmcp MCP server（permissions / tools / server / main）
+│   └── http-cli/               # 薄 CLI 二进制（run 子命令，默认全文件执行）
 ├── apps/
-│   └── desktop/              # Vue 3 SPA
-│       └── src/
-│           ├── components/   # editor/、request-pane/、response-pane/、env-switcher/、history/
-│           ├── composables/
-│           ├── stores/      # environment、request、response、history、settings
-│           ├── lib/
-│           │   ├── backend/ # 平台适配：tauri.ts / http.ts + per-domain adapters
-│           │   ├── codemirror/ # lang-http-editor 语言包
-│           │   └── configCrypto.ts
-│           ├── i18n/
-│           └── types/
-└── packages/                # npm 分发
-    ├── cli/                # @http-client-pro/cli
-    ├── mcp-server/        # @http-client-pro/mcp-server
+│   └── desktop/              # Vue 3 + Tauri 2 桌面端
+│       ├── src/
+│       │   ├── components/   # EditorPane / RequestToolbar / ResponsePane 等
+│       │   ├── composables/  # 执行、会话恢复等组合式函数
+│       │   ├── stores/       # environment、request、response、history、settings
+│       │   ├── lib/
+│       │   │   ├── backend/  # 平台适配：http.ts / tauri.ts + detectAdapter
+│       │   │   └── codemirror/ # .http 语言包 + 扩展（装饰/补全/折叠）
+│       │   ├── styles/       # 全局样式与主题
+│       │   ├── types/
+│       │   └── assets/       # 字体等静态资源
+│       └── src-tauri/        # Tauri 壳（Cargo workspace 成员）
+└── packages/                 # npm 分发（规划中，尚未创建）
+    ├── cli/                  # @http-client-pro/cli
+    ├── mcp-server/           # @http-client-pro/mcp-server
     └── cli-{platform}/、mcp-{platform}/   # 平台子包
 ```
 
@@ -220,6 +226,8 @@ assert(status === 200, "auth failed");
 | CLI | `http-cli`（薄壳） | — | `@http-client-pro/cli` npm 包 |
 | MCP | `http-mcp`（rmcp） | — | `@http-client-pro/mcp-server`，供 Claude Code/Cursor/Windsurf 调用 |
 
+> 注（截至 v0.5.1）：Web/Docker 端仅 **REST + SSE** 落地；`tower-http` 静态托管、WebSocket 与 Docker 镜像均未实现（仓库根 `Dockerfile` 存在但不可构建，见 §8 Phase 5）。
+
 MCP 权限分层（同 dbx）：`read_only`（仅解析展示）/ `safe_write`（可执行 GET/HEAD/OPTIONS）/ `high_risk_write`（全方法），在 Settings → MCP 配置允许的文件/集合。
 
 ## 8. 实施阶段
@@ -258,7 +266,7 @@ MCP 权限分层（同 dbx）：`read_only`（仅解析展示）/ `safe_write`�
 ### Phase 5 — 多端
 - `http-web`（axum REST + SSE 流式响应 + utoipa OpenAPI）
 - 前端 `lib/backend/http.ts` 适配，双传输切换
-- Docker 镜像
+- Docker 镜像（未落地：`Dockerfile` 存在但不可构建，无 CI 任务）
 - `http-cli`（执行单个 `.http` 文件 / 单个请求）
 - `http-mcp`（rmcp，权限分层）
 

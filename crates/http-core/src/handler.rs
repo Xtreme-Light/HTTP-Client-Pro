@@ -4,11 +4,19 @@
 //! the JetBrains HTTP Client script API:
 //!
 //! - `client.test(name, fn)` / `client.assert(cond, msg)` / `client.exit()`
-//! - `client.global.set/get/clear/clearAll/all`, `client.log(...)`
+//! - `client.global.set/get/isEmpty/clear/clearAll/all`,
+//!   `client.global.headers.set(name, value | null)`
+//! - `client.variables.{environment,global,file,request}` — one access point
+//!   for the four scopes (the `global` / `request` ones are the same stores
+//!   as `client.global` / `request.variables`)
+//! - `client.log(...)` and `console.log|info|debug|warn|error(...)`
 //! - `response.status/body/headers.value|valueOf|valuesOf/contentType`
 //! - `request.variables.set/get`, `request.environment.get`,
 //!   `request.body.tryGetSubstituted()`, `request.iteration()`,
 //!   `request.templateValue(i)`, `request.method/url/headers`
+//! - the dynamic variables as plain values: `$uuid`, `$timestamp`,
+//!   `$isoTimestamp`, `$randomInt`, `$random.<generator>`, `$env.<NAME>`,
+//!   `$projectRoot`, `$historyFolder`
 //! - `crypto.<algo>()` / `crypto.hmac.<algo>()` hash chains
 //! - `jsonPath(obj, expr)`
 //! - `import {x} from "./module"` (resolved on the Rust side before eval)
@@ -27,10 +35,10 @@ use rquickjs::{
     context::Ctx, function::Rest, prelude::Coerced, CaughtError, Context, Function, IntoJs, Object,
     Runtime, Value,
 };
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::dispatch::DispatchResponse;
@@ -46,40 +54,9 @@ pub const DEFAULT_HANDLER_TIMEOUT: Duration = Duration::from_secs(30);
 /// deliberate exit is not reported as a script error.
 const EXIT_SENTINEL: &str = "__http_client_exit__";
 
-/// Outcome of one `client.test(name, fn)` call.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct TestResult {
-    pub name: String,
-    pub passed: bool,
-    /// Failure message (assertion text or exception message), if any.
-    pub message: Option<String>,
-}
-
-/// A variable write requested by a script (`request.variables.set`). The
-/// runner applies these to the [`Environment`] after the script finishes.
-#[derive(Debug, Clone, PartialEq)]
-pub struct VarWrite {
-    pub layer: Layer,
-    pub key: String,
-    pub value: VarValue,
-}
-
-/// Request-side data exposed to scripts as the `request` object.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct RequestInfo {
-    pub method: String,
-    /// Fully substituted request URL.
-    pub url: String,
-    pub headers: Vec<(String, String)>,
-    /// Substituted body text (`request.body.tryGetSubstituted()`); `None` when
-    /// there is no body or substitution failed.
-    pub body: Option<String>,
-    /// 0-based loop iteration index (`request.iteration()`).
-    pub iteration: usize,
-    /// Values bound for the request's `{{$.path}}` templates, in order of
-    /// appearance (`request.templateValue(i)`).
-    pub template_values: Vec<serde_json::Value>,
-}
+/// Script result types live in [`crate::run`] so hosts can use them without the
+/// script engine; they are re-exported here for the historical paths.
+pub use crate::run::{RequestInfo, TestResult, VarWrite};
 
 /// Everything a single script run may read.
 pub struct HandlerInput<'a> {
@@ -91,17 +68,30 @@ pub struct HandlerInput<'a> {
     pub base_dir: Option<&'a Path>,
 }
 
-/// Per-run state shared between Rust and the JS sandbox via `Rc<RefCell>`.
+/// Per-run state shared between Rust and the JS sandbox via `Arc<Mutex>`.
+///
+/// Behind the lock (not `Rc<RefCell>`) so [`HandlerRuntime`] is `Send + Sync`:
+/// desktop / server hosts keep one in their shared state and clone it per run.
 /// A single `HandlerRuntime` can run multiple scripts; `globals` persist
 /// across runs, everything else accumulates until the caller drains it.
 #[derive(Default)]
 struct HandlerState {
     globals: HashMap<String, String>,
+    /// Headers registered with `client.global.headers.set(...)`, in the order
+    /// they were first set. The runner adds them to every request sent after
+    /// the script that set them.
+    global_headers: Vec<(String, String)>,
     logs: Vec<String>,
     diagnostics: Vec<Diagnostic>,
     tests: Vec<TestResult>,
     var_writes: Vec<VarWrite>,
     exit: bool,
+}
+
+/// Lock the shared script state. A poisoned lock (a panic inside a native
+/// closure) still yields the data, so later runs can drain what was recorded.
+fn lock(state: &Arc<Mutex<HandlerState>>) -> std::sync::MutexGuard<'_, HandlerState> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Immutable per-run inputs, shared with the native closures.
@@ -114,8 +104,11 @@ struct RunData {
 ///
 /// Cheap to construct; the heavy QuickJS `Runtime` is created per run so a
 /// no-op request (no `<`/`>` handler) pays nothing.
+#[derive(Clone)]
 pub struct HandlerRuntime {
-    state: Rc<RefCell<HandlerState>>,
+    /// Clones share this state: `client.global` set through one clone is
+    /// visible through every other.
+    state: Arc<Mutex<HandlerState>>,
     /// Per-script execution timeout. Override with [`Self::with_timeout`].
     timeout: Duration,
 }
@@ -131,7 +124,7 @@ impl HandlerRuntime {
     /// per-script timeout ([`DEFAULT_HANDLER_TIMEOUT`]).
     pub fn new() -> Self {
         Self {
-            state: Rc::new(RefCell::new(HandlerState::default())),
+            state: Arc::new(Mutex::new(HandlerState::default())),
             timeout: DEFAULT_HANDLER_TIMEOUT,
         }
     }
@@ -215,7 +208,7 @@ impl HandlerRuntime {
             // then evaluate the script with the import lines removed.
             let imports = collect_imports(script, input.base_dir);
             for diag in imports.diagnostics {
-                state.borrow_mut().diagnostics.push(diag);
+                lock(&state).diagnostics.push(diag);
             }
             for (_path, source) in &imports.modules {
                 eval_capture(&ctx, &state, source);
@@ -266,52 +259,72 @@ impl HandlerRuntime {
     /// merge these into an [`Environment`] so later requests can substitute
     /// `{{key}}` references (TDD P3-6).
     pub fn globals(&self) -> HashMap<String, String> {
-        self.state.borrow().globals.clone()
+        lock(&self.state).globals.clone()
     }
 
     /// `client.log(...)` output accumulated so far.
     pub fn logs(&self) -> Vec<String> {
-        self.state.borrow().logs.clone()
+        lock(&self.state).logs.clone()
     }
 
     /// Diagnostics accumulated from assertion failures and JS exceptions.
     pub fn diagnostics(&self) -> Vec<Diagnostic> {
-        self.state.borrow().diagnostics.clone()
+        lock(&self.state).diagnostics.clone()
     }
 
     /// `client.test(...)` outcomes accumulated so far.
     pub fn tests(&self) -> Vec<TestResult> {
-        self.state.borrow().tests.clone()
+        lock(&self.state).tests.clone()
     }
 
     /// Drain the recorded test outcomes.
     pub fn take_tests(&mut self) -> Vec<TestResult> {
-        std::mem::take(&mut self.state.borrow_mut().tests)
+        std::mem::take(&mut lock(&self.state).tests)
     }
 
     /// Drain the captured log lines.
     pub fn take_logs(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.state.borrow_mut().logs)
+        std::mem::take(&mut lock(&self.state).logs)
     }
 
     /// Drain the recorded diagnostics.
     pub fn take_diagnostics(&mut self) -> Vec<Diagnostic> {
-        std::mem::take(&mut self.state.borrow_mut().diagnostics)
+        std::mem::take(&mut lock(&self.state).diagnostics)
     }
 
     /// Drain the variable writes requested by scripts.
     pub fn take_var_writes(&mut self) -> Vec<VarWrite> {
-        std::mem::take(&mut self.state.borrow_mut().var_writes)
+        std::mem::take(&mut lock(&self.state).var_writes)
     }
 
     /// `true` once a script called `client.exit()`; the runner stops the file.
     pub fn exit_requested(&self) -> bool {
-        self.state.borrow().exit
+        lock(&self.state).exit
+    }
+
+    /// Pre-populate the `client.global` store (e.g. from a persisted session)
+    /// before the first script runs. Existing entries with the same name are
+    /// overwritten.
+    pub fn set_globals(&mut self, globals: impl IntoIterator<Item = (String, String)>) {
+        lock(&self.state).globals.extend(globals);
+    }
+
+    /// Forget a `client.exit()` recorded by an earlier run, so a new run starts
+    /// in a non-exiting state.
+    pub fn reset_exit(&mut self) {
+        lock(&self.state).exit = false;
     }
 
     /// Drop all accumulated globals (`client.global.clearAll` from Rust).
     pub fn clear_globals(&mut self) {
-        self.state.borrow_mut().globals.clear();
+        lock(&self.state).globals.clear();
+    }
+
+    /// Headers set with `client.global.headers.set(...)` by earlier scripts,
+    /// in the order they were first set. Unlike the globals they live only as
+    /// long as this runtime: a whole-file run (CLI) or one single-request run.
+    pub fn global_headers(&self) -> Vec<(String, String)> {
+        lock(&self.state).global_headers.clone()
     }
 }
 
@@ -339,7 +352,7 @@ fn diag(message: impl Into<String>) -> Diagnostic {
 
 /// Evaluate `source`, converting JS exceptions into `Handler` diagnostics.
 /// The `client.exit()` sentinel is recognised and silently swallowed.
-fn eval_capture(ctx: &Ctx, state: &Rc<RefCell<HandlerState>>, source: &str) {
+fn eval_capture(ctx: &Ctx, state: &Arc<Mutex<HandlerState>>, source: &str) {
     let eval_result: rquickjs::Result<Value> = ctx.eval(source);
     if let Err(e) = eval_result {
         let caught = CaughtError::from_error(ctx, e);
@@ -347,8 +360,7 @@ fn eval_capture(ctx: &Ctx, state: &Rc<RefCell<HandlerState>>, source: &str) {
         if text.contains(EXIT_SENTINEL) {
             return;
         }
-        state
-            .borrow_mut()
+        lock(state)
             .diagnostics
             .push(diag(format!("script error: {text}")));
     }
@@ -358,11 +370,7 @@ fn eval_capture(ctx: &Ctx, state: &Rc<RefCell<HandlerState>>, source: &str) {
 // Native layer (`__native.*`) — primitives and JSON strings only
 // ---------------------------------------------------------------------------
 
-fn build_native(
-    ctx: &Ctx,
-    state: Rc<RefCell<HandlerState>>,
-    run_data: Rc<RunData>,
-) -> Result<()> {
+fn build_native(ctx: &Ctx, state: Arc<Mutex<HandlerState>>, run_data: Rc<RunData>) -> Result<()> {
     let native = Object::new(ctx.clone()).map_err(|e| handler_err("native obj", e))?;
 
     // --- logs / diagnostics / tests -------------------------------------
@@ -372,7 +380,7 @@ fn build_native(
         &native,
         "assertFailed",
         Function::new(ctx.clone(), move |msg: String| {
-            st.borrow_mut().diagnostics.push(diag(msg));
+            lock(&st).diagnostics.push(diag(msg));
         })
         .map_err(|e| handler_err("assertFailed", e))?,
     )?;
@@ -385,7 +393,7 @@ fn build_native(
         Function::new(
             ctx.clone(),
             move |name: String, passed: bool, message: String| {
-                st.borrow_mut().tests.push(TestResult {
+                lock(&st).tests.push(TestResult {
                     name,
                     passed,
                     message: if message.is_empty() {
@@ -405,7 +413,7 @@ fn build_native(
         &native,
         "markExit",
         Function::new(ctx.clone(), move || {
-            st.borrow_mut().exit = true;
+            lock(&st).exit = true;
         })
         .map_err(|e| handler_err("markExit", e))?,
     )?;
@@ -417,7 +425,7 @@ fn build_native(
         &native,
         "globalSet",
         Function::new(ctx.clone(), move |key: String, value: String| {
-            st.borrow_mut().globals.insert(key, value);
+            lock(&st).globals.insert(key, value);
         })
         .map_err(|e| handler_err("globalSet", e))?,
     )?;
@@ -428,7 +436,7 @@ fn build_native(
         &native,
         "globalGet",
         Function::new(ctx.clone(), move |key: String| -> Option<String> {
-            st.borrow().globals.get(&key).cloned()
+            lock(&st).globals.get(&key).cloned()
         })
         .map_err(|e| handler_err("globalGet", e))?,
     )?;
@@ -439,7 +447,7 @@ fn build_native(
         &native,
         "globalClear",
         Function::new(ctx.clone(), move |key: String| {
-            st.borrow_mut().globals.remove(&key);
+            lock(&st).globals.remove(&key);
         })
         .map_err(|e| handler_err("globalClear", e))?,
     )?;
@@ -450,7 +458,7 @@ fn build_native(
         &native,
         "globalClearAll",
         Function::new(ctx.clone(), move || {
-            st.borrow_mut().globals.clear();
+            lock(&st).globals.clear();
         })
         .map_err(|e| handler_err("globalClearAll", e))?,
     )?;
@@ -461,8 +469,7 @@ fn build_native(
         &native,
         "globalAll",
         Function::new(ctx.clone(), move || -> String {
-            let map: serde_json::Map<String, serde_json::Value> = st
-                .borrow()
+            let map: serde_json::Map<String, serde_json::Value> = lock(&st)
                 .globals
                 .iter()
                 .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
@@ -470,6 +477,42 @@ fn build_native(
             serde_json::Value::Object(map).to_string()
         })
         .map_err(|e| handler_err("globalAll", e))?,
+    )?;
+
+    let st = state.clone();
+    install(
+        ctx,
+        &native,
+        "globalIsEmpty",
+        Function::new(ctx.clone(), move || -> bool {
+            lock(&st).globals.is_empty()
+        })
+        .map_err(|e| handler_err("globalIsEmpty", e))?,
+    )?;
+
+    // `client.global.headers.set(name, value)`: a `None` (JS `null`) removes.
+    // Names compare case-insensitively; the latest spelling is kept.
+    let st = state.clone();
+    install(
+        ctx,
+        &native,
+        "globalHeaderSet",
+        Function::new(ctx.clone(), move |name: String, value: Option<String>| {
+            let mut state = lock(&st);
+            let position = state
+                .global_headers
+                .iter()
+                .position(|(n, _)| n.eq_ignore_ascii_case(&name));
+            match (position, value) {
+                (Some(i), Some(v)) => state.global_headers[i] = (name, v),
+                (Some(i), None) => {
+                    state.global_headers.remove(i);
+                }
+                (None, Some(v)) => state.global_headers.push((name, v)),
+                (None, None) => {}
+            }
+        })
+        .map_err(|e| handler_err("globalHeaderSet", e))?,
     )?;
 
     // --- request.variables / request.environment -------------------------
@@ -483,8 +526,7 @@ fn build_native(
         "varGet",
         Function::new(ctx.clone(), move |key: String| -> Option<String> {
             // A value written earlier in the same run wins over the snapshot.
-            if let Some(w) = st
-                .borrow()
+            if let Some(w) = lock(&st)
                 .var_writes
                 .iter()
                 .rev()
@@ -508,7 +550,7 @@ fn build_native(
                 Ok(v) => VarValue::Json(v),
                 Err(_) => VarValue::Str(json),
             };
-            st.borrow_mut().var_writes.push(VarWrite {
+            lock(&st).var_writes.push(VarWrite {
                 layer: Layer::Request,
                 key,
                 value,
@@ -526,6 +568,52 @@ fn build_native(
             rd.env.get_value(&key).map(|v| v.as_json().to_string())
         })
         .map_err(|e| handler_err("envGet", e))?,
+    )?;
+
+    // `client.variables.file.get(name)` — the `@name = value` layer only.
+    let rd = run_data.clone();
+    install(
+        ctx,
+        &native,
+        "fileGet",
+        Function::new(ctx.clone(), move |key: String| -> Option<String> {
+            rd.env
+                .get_layer_value(Layer::File, &key)
+                .map(|v| v.as_json().to_string())
+        })
+        .map_err(|e| handler_err("fileGet", e))?,
+    )?;
+
+    // Dynamic variables (`$uuid`, `$random.integer(1,3)`, `$env.HOME`, …) as
+    // plain values: the resolver a request's `{{…}}` placeholders go through.
+    let rd = run_data.clone();
+    install(
+        ctx,
+        &native,
+        "dynamic",
+        Function::new(ctx.clone(), move |name: String| -> Option<String> {
+            crate::dynamic::resolve_dynamic(&name, &rd.env).map(|v| v.as_json().to_string())
+        })
+        .map_err(|e| handler_err("dynamic", e))?,
+    )?;
+
+    // `$env` — a snapshot of the process environment as a JSON object.
+    install(
+        ctx,
+        &native,
+        "envAll",
+        Function::new(ctx.clone(), || -> String {
+            let map: serde_json::Map<String, serde_json::Value> = std::env::vars_os()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        serde_json::Value::String(v.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            serde_json::Value::Object(map).to_string()
+        })
+        .map_err(|e| handler_err("envAll", e))?,
     )?;
 
     let rd = run_data.clone();
@@ -677,7 +765,7 @@ fn build_request_info(ctx: &Ctx, request: &RequestInfo) -> Result<()> {
 }
 
 /// Install `client.log(...)` — the rest of `client` is filled in by the glue.
-fn build_client(ctx: &Ctx, state: Rc<RefCell<HandlerState>>) -> Result<()> {
+fn build_client(ctx: &Ctx, state: Arc<Mutex<HandlerState>>) -> Result<()> {
     let client = Object::new(ctx.clone()).map_err(|e| handler_err("client obj", e))?;
     let log_fn = Function::new(ctx.clone(), move |args: Rest<Coerced<String>>| {
         let joined = args
@@ -686,7 +774,7 @@ fn build_client(ctx: &Ctx, state: Rc<RefCell<HandlerState>>) -> Result<()> {
             .map(|c| c.0.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        state.borrow_mut().logs.push(joined);
+        lock(&state).logs.push(joined);
     })
     .map_err(|e| handler_err("client.log", e))?;
     client
@@ -701,10 +789,10 @@ fn build_client(ctx: &Ctx, state: Rc<RefCell<HandlerState>>) -> Result<()> {
 /// Install the global `assert(cond, msg)` function (spec 4.5 — `assert` is a
 /// top-level name, distinct from `client.assert`). On failure it records a
 /// diagnostic and continues execution (does NOT throw).
-fn build_assert(ctx: &Ctx, state: Rc<RefCell<HandlerState>>) -> Result<()> {
+fn build_assert(ctx: &Ctx, state: Arc<Mutex<HandlerState>>) -> Result<()> {
     let assert_fn = Function::new(ctx.clone(), move |cond: bool, msg: String| {
         if !cond {
-            state.borrow_mut().diagnostics.push(diag(msg));
+            lock(&state).diagnostics.push(diag(msg));
         }
     })
     .map_err(|e| handler_err("assert", e))?;
@@ -718,7 +806,7 @@ fn build_assert(ctx: &Ctx, state: Rc<RefCell<HandlerState>>) -> Result<()> {
 fn build_response(
     ctx: &Ctx,
     response: Option<&DispatchResponse>,
-    state: Rc<RefCell<HandlerState>>,
+    state: Arc<Mutex<HandlerState>>,
 ) -> Result<()> {
     let Some(response) = response else {
         ctx.globals()
@@ -749,8 +837,7 @@ fn build_response(
             .map_err(|e| handler_err("body into_js", e))?;
         parse_fn.call((body_js_str,)).unwrap_or_else(|e| {
             // Surface a parse error as a diagnostic instead of bubbling.
-            state
-                .borrow_mut()
+            lock(&state)
                 .diagnostics
                 .push(diag(format!("JSON.parse failed: {e}")));
             Value::new_undefined(ctx.clone())
@@ -1129,6 +1216,92 @@ var crypto = {
 function jsonPath(obj, expr) {
     return __parseJsonOrUndefined(__native.jsonPath(JSON.stringify(obj), expr));
 }
+
+// `console.*`: scripts written for JetBrains HTTP Client log through it. All
+// five methods feed the same sink as `client.log`.
+var console = {};
+(function () {
+    var names = ["log", "info", "debug", "warn", "error"];
+    for (var i = 0; i < names.length; i++) {
+        console[names[i]] = function () { client.log.apply(client, arguments); };
+    }
+}());
+
+Object.defineProperty(client.global, "isEmpty", {
+    get: function () { return __native.globalIsEmpty(); }
+});
+
+// Global headers: applied to the current request (from a pre-request script)
+// and to every request sent after the script that set them. `null` removes.
+client.global.headers = {
+    set: function (name, value) {
+        __native.globalHeaderSet(
+            String(name),
+            value === null || value === undefined
+                ? null
+                : (typeof value === "string" ? value : JSON.stringify(value))
+        );
+    }
+};
+
+// One access point for the four variable scopes. The `global` and `request`
+// views are the very stores behind `client.global` and `request.variables`.
+client.variables = {
+    environment: {
+        get: function (k) { return __parseJsonOrUndefined(__native.envGet(k)); }
+    },
+    file: {
+        get: function (k) { return __parseJsonOrUndefined(__native.fileGet(k)); }
+    },
+    global: client.global,
+    request: request.variables
+};
+
+// Dynamic variables are plain values inside scripts, like in a request.
+// Getter properties generate a fresh value on every access, and nothing is
+// evaluated (or created, for `$historyFolder`) until a script reads it.
+function __dynamic(name) {
+    return __parseJsonOrUndefined(__native.dynamic(name));
+}
+
+function __range(from, to) {
+    if (from === undefined || from === null) { return ""; }
+    if (to === undefined || to === null) { return String(from); }
+    return from + "," + to;
+}
+
+function __length(n) {
+    return n === undefined || n === null ? "" : String(n);
+}
+
+var $random = {
+    integer: function (from, to) { return __dynamic("$random.integer(" + __range(from, to) + ")"); },
+    float: function (from, to) { return __dynamic("$random.float(" + __range(from, to) + ")"); },
+    alphabetic: function (n) { return __dynamic("$random.alphabetic(" + __length(n) + ")"); },
+    alphanumeric: function (n) { return __dynamic("$random.alphanumeric(" + __length(n) + ")"); },
+    hexadecimal: function (n) { return __dynamic("$random.hexadecimal(" + __length(n) + ")"); }
+};
+// `$random.uuid` and `$random.email` are properties, not calls.
+Object.defineProperty($random, "uuid", {
+    get: function () { return __dynamic("$random.uuid"); }
+});
+Object.defineProperty($random, "email", {
+    get: function () { return __dynamic("$random.email"); }
+});
+
+var $env = JSON.parse(__native.envAll());
+
+(function () {
+    var names = ["$uuid", "$timestamp", "$isoTimestamp", "$randomInt", "$projectRoot", "$historyFolder"];
+    for (var i = 0; i < names.length; i++) {
+        Object.defineProperty(globalThis, names[i], {
+            configurable: true,
+            get: (function (name) {
+                return function () { return __dynamic(name); };
+            }(names[i]))
+        });
+    }
+}());
 "#;
 
 #[cfg(test)]

@@ -66,13 +66,15 @@ async fn post_execute_returns_dispatch_response_json() {
 
 #[tokio::test]
 async fn post_execute_returns_4xx_for_upstream_unreachable() {
-    // Use an obviously-closed port (port 1 is reserved, will not bind).
+    // Port 1 is reserved and will not bind. The short `@timeout` keeps the test
+    // fast on hosts that black-hole loopback SYNs to closed ports instead of
+    // refusing them (e.g. WSL2 mirrored networking with the firewall on).
     let url = spawn_no_auth().await;
     let client = reqwest::Client::new();
     let res = client
         .post(format!("{url}/execute"))
         .header("Content-Type", "text/plain")
-        .body("GET http://127.0.0.1:1/api\n")
+        .body("# @timeout 1500\nGET http://127.0.0.1:1/api\n")
         .send()
         .await
         .expect("send");
@@ -82,7 +84,62 @@ async fn post_execute_returns_4xx_for_upstream_unreachable() {
         res.status()
     );
     let json: Value = res.json().await.expect("json");
-    assert!(json["error"].as_str().unwrap().contains("connection"));
+    // Refused connects report a connection error; black-holed ones time out.
+    let err = json["error"].as_str().unwrap().to_lowercase();
+    assert!(
+        err.contains("connection") || err.contains("timed out"),
+        "unexpected error: {err}"
+    );
+}
+
+// --- UI variables are substituted server-side ---
+
+#[tokio::test]
+async fn post_execute_substitutes_variables_from_header() {
+    use base64::Engine as _;
+
+    let upstream = httpmock::MockServer::start();
+    // 只有 host 与 token 都被正确替换，这次请求才会命中这个 mock
+    upstream.mock(|when, then| {
+        when.method(httpmock::Method::GET)
+            .path("/api/get")
+            .query_param("token", "s3cret");
+        then.status(200).body("hello");
+    });
+
+    let url = spawn_no_auth().await;
+    let vars = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(serde_json::json!({ "host": upstream.url(""), "token": "s3cret" }).to_string());
+    let client = reqwest::Client::new();
+    let res = client
+        .post(format!("{url}/execute"))
+        .header("Content-Type", "text/plain")
+        .header("X-Variables", vars)
+        .body("GET {{host}}/api/get?token={{token}}\n")
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(res.status(), 200);
+    let json: Value = res.json().await.expect("json");
+    assert_eq!(json["status"], 200);
+    assert_eq!(json["body"], "hello");
+}
+
+#[tokio::test]
+async fn post_execute_rejects_malformed_variables_with_400() {
+    let url = spawn_no_auth().await;
+    let res = reqwest::Client::new()
+        .post(format!("{url}/execute"))
+        .header("Content-Type", "text/plain")
+        .header("X-Variables", "%%%not-base64%%%")
+        .body("GET http://127.0.0.1:1/api\n")
+        .send()
+        .await
+        .expect("send");
+    // 变量表非法是调用方的错 — 400 + 诊断，而不是把请求原样发出去
+    assert_eq!(res.status(), 400);
+    let json: Value = res.json().await.expect("json");
+    assert!(json["error"].as_str().unwrap().contains("variables"));
 }
 
 // --- P5-1: OpenAPI spec is served ---
@@ -223,4 +280,181 @@ async fn healthz_openapi_lists_healthz() {
     let spec: Value = res.json().await.expect("json");
     let paths = spec["paths"].as_object().expect("paths is object");
     assert!(paths.contains_key("/healthz"), "spec lists /healthz");
+}
+
+// --- scripts in requests (spec chapter 4 / 4.5) on the Web API ---
+
+async fn post_source(url: &str, body: &str) -> (u16, Value) {
+    let res = reqwest::Client::new()
+        .post(format!("{url}/execute"))
+        .header("Content-Type", "text/plain")
+        .body(body.to_string())
+        .send()
+        .await
+        .expect("send");
+    let status = res.status().as_u16();
+    (status, res.json().await.expect("json"))
+}
+
+#[tokio::test]
+async fn post_execute_runs_the_response_handler() {
+    let upstream = httpmock::MockServer::start();
+    let m = upstream.mock(|when, then| {
+        when.method(httpmock::Method::GET).path("/api/items");
+        then.status(200)
+            .header("Content-Type", "application/json")
+            .header("Set-Cookie", "a=1")
+            .header("Set-Cookie", "b=2")
+            .body("{\"ok\":true}");
+    });
+    let url = spawn_no_auth().await;
+    let body = format!(
+        "GET {}\n\n> {{%\n  client.test(\"ok\", function() {{ client.assert(response.body.ok === true, \"not ok\") }});\n  client.log(\"hi from script\");\n%}}\n",
+        upstream.url("/api/items")
+    );
+
+    let (status, json) = post_source(&url, &body).await;
+
+    assert_eq!(status, 200);
+    assert_eq!(json["script"]["tests"][0]["name"], "ok");
+    assert_eq!(json["script"]["tests"][0]["passed"], true);
+    assert_eq!(json["script"]["logs"][0], "hi from script");
+    assert_eq!(json["script"]["diagnostics"], serde_json::json!([]));
+    assert_eq!(json["request"]["method"], "GET");
+    assert_eq!(json["request"]["url"], upstream.url("/api/items"));
+    // 重复的响应头不再丢失
+    let cookies: Vec<&str> = json["header_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|pair| pair[0] == "set-cookie")
+        .map(|pair| pair[1].as_str().unwrap())
+        .collect();
+    assert_eq!(cookies, vec!["a=1", "b=2"]);
+    m.assert_hits(1);
+}
+
+#[tokio::test]
+async fn client_global_persists_between_requests_of_one_server() {
+    let upstream = httpmock::MockServer::start();
+    upstream.mock(|when, then| {
+        when.method(httpmock::Method::GET).path("/auth");
+        then.status(200)
+            .header("Content-Type", "application/json")
+            .body("{\"token\":\"abc123\"}");
+    });
+    let me = upstream.mock(|when, then| {
+        when.method(httpmock::Method::GET)
+            .path("/me")
+            .header("Authorization", "Bearer abc123");
+        then.status(200);
+    });
+    let url = spawn_no_auth().await;
+    let base = upstream.url("");
+
+    let (status, _) = post_source(
+        &url,
+        &format!(
+            "GET {base}/auth\n\n> {{% client.global.set(\"auth\", response.body.token); %}}\n"
+        ),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, json) = post_source(
+        &url,
+        &format!("GET {base}/me\nAuthorization: Bearer {{{{auth}}}}\n"),
+    )
+    .await;
+
+    assert_eq!(status, 200, "{json}");
+    me.assert_hits(1);
+}
+
+#[tokio::test]
+async fn file_refs_resolve_against_the_configured_base_dir() {
+    let upstream = httpmock::MockServer::start();
+    let m = upstream.mock(|when, then| {
+        when.method(httpmock::Method::POST)
+            .path("/api/add")
+            .body("from-file");
+        then.status(200);
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("input.txt"), "from-file").unwrap();
+    let server = http_web::Server::builder()
+        .with_base_dir(tmp.path().to_path_buf())
+        .build();
+    let addr = server.bind_ephemeral().await;
+
+    let (status, json) = post_source(
+        &format!("http://{addr}"),
+        &format!("POST {}\n\n< ./input.txt\n", upstream.url("/api/add")),
+    )
+    .await;
+
+    assert_eq!(status, 200, "{json}");
+    m.assert_hits(1);
+}
+
+#[tokio::test]
+async fn pre_request_exit_is_reported_as_a_client_error() {
+    let url = spawn_no_auth().await;
+
+    let (status, json) =
+        post_source(&url, "< {% client.exit() %}\nGET http://127.0.0.1:1/\n").await;
+
+    assert_eq!(status, 400);
+    assert!(
+        json["error"].as_str().unwrap().contains("client.exit()"),
+        "{json}"
+    );
+}
+
+#[tokio::test]
+async fn sse_done_event_carries_script_results() {
+    let upstream = httpmock::MockServer::start();
+    upstream.mock(|when, then| {
+        when.method(httpmock::Method::GET).path("/api/items");
+        then.status(200);
+    });
+    let url = spawn_no_auth().await;
+    let src = format!(
+        "GET {}\n\n> {{% client.log(\"via sse\"); %}}\n",
+        upstream.url("/api/items")
+    );
+    let res = reqwest::Client::new()
+        .get(format!("{url}/sse/execute"))
+        .query(&[("src", src.as_str())])
+        .send()
+        .await
+        .expect("send");
+    let text = res.text().await.expect("sse body");
+
+    assert!(text.contains("event: done"), "{text}");
+    assert!(text.contains("via sse"), "{text}");
+}
+
+#[tokio::test]
+async fn cookies_are_shared_by_the_requests_of_one_server() {
+    // 与桌面端 / MCP 一致：一次会话里的请求共用一个 cookie 罐
+    let upstream = httpmock::MockServer::start();
+    upstream.mock(|when, then| {
+        when.method(httpmock::Method::GET).path("/login");
+        then.status(200).header("Set-Cookie", "session=abc; Path=/");
+    });
+    let me = upstream.mock(|when, then| {
+        when.method(httpmock::Method::GET)
+            .path("/me")
+            .header("Cookie", "session=abc");
+        then.status(200);
+    });
+    let url = spawn_no_auth().await;
+    let base = upstream.url("");
+
+    let (status, _) = post_source(&url, &format!("GET {base}/login\n")).await;
+    assert_eq!(status, 200);
+    let (status, json) = post_source(&url, &format!("GET {base}/me\n")).await;
+
+    assert_eq!(status, 200, "{json}");
+    me.assert_hits(1);
 }

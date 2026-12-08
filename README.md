@@ -1,6 +1,6 @@
 # HTTP Client Pro
 
-支持 [HTTP Request in Editor 格式](./spec.md)（`.http` / `.rest`）的 HTTP 客户端工具，对标 JetBrains HTTP Client / VS Code REST Client。采用"单核多端"架构，一个 Rust 核心库同时覆盖 CLI、Web/Docker、MCP 三种交付场景。
+支持 [HTTP Request in Editor 格式](./spec.md)（`.http` / `.rest`）的 HTTP 客户端工具，对标 JetBrains HTTP Client / VS Code REST Client。采用"单核多端"架构，一个 Rust 核心库同时覆盖 CLI、Web、桌面、MCP 四种交付场景（Web 容器化部署尚未落地）。
 
 ## 功能特性
 
@@ -9,7 +9,9 @@
 - 环境变量 `{{var}}` 替换（path / header / body）
 - 消息体文件引用 `< ./body.json` 与响应引用 `<> response.json`
 - Multipart `form-data` 自动拼装
-- 响应处理脚本 `> {% ... %}`（QuickJS / ES5.1 沙箱执行）
+- 响应处理脚本 `> {% ... %}` 与前置脚本 `< {% ... %}`（QuickJS 沙箱执行，API 与 JetBrains HTTP Client 对齐：`client.test` / `client.global` / `client.global.headers` / `console.log`，桌面、CLI、Web、MCP 四端一致）
+- JSONPath 循环（`{{$.clients..id}}`）、`>> file` / `<> file` 输出、文件内变量 `@name = value`
+- 动态变量 `{{$uuid}}` / `{{$timestamp}}` / `{{$random.*}}` / `{{$env.NAME}}`
 - 请求命名（`### 登录`）与按名选择执行
 - lenient 解析：单请求出错不阻断后续请求
 
@@ -18,17 +20,19 @@
 ```
 http_client_pro/
 ├── crates/
-│   ├── http-core/   # 共享核心：lexer + parser + executor + JS handler
+│   ├── http-core/   # 共享核心：lexer + parser + executor + runner + JS handler
 │   ├── http-cli/    # 命令行工具
 │   ├── http-web/    # axum Web 服务（REST + SSE + OpenAPI）
-│   └── http-mcp/   # MCP server（rmcp，权限分层）
-├── apps/desktop/    # Vue 3 + Tauri 桌面端
+│   └── http-mcp/    # MCP server（rmcp，权限分层）
+├── apps/desktop/    # Vue 3 + Tauri 2 桌面端
 │   ├── src/         # Vue 3 前端源码
-│   └── src-tauri/   # Tauri Rust 后端
+│   └── src-tauri/   # Tauri Rust 后端（Cargo workspace 成员）
+├── example/         # Phase 7 官方示例 fixtures（端点已替换为 httpbin）
+├── .github/workflows/  # CI：测试 + clippy（ci.yml）、桌面打包与 Release 发版（package.yml）
 ├── spec.md          # 格式规范
 ├── plan.md          # 实施计划
 ├── TDD.md           # 测试清单
-└── Dockerfile       # Web 端 Docker 镜像
+└── Dockerfile       # Web 端镜像（已修复，尚未完整构建验证，见后文说明）
 ```
 
 ## 快速开始
@@ -36,7 +40,8 @@ http_client_pro/
 ### 前置要求
 
 - Rust 1.88+（`rustup`）
-- 可选：Docker（用于 Web 端容器化部署）
+
+Web 端目前以二进制或源码方式运行，容器化部署尚未落地（见下文 [Docker 部署](#docker-部署待验证)）。
 
 ### 构建
 
@@ -51,7 +56,8 @@ cargo build --release
 ### 运行测试
 
 ```bash
-cargo test --workspace          # 全部测试（186 tests / 22 suites）
+cargo test --workspace          # 全部测试（4 个核心 crate：405 tests / 26 suites；
+                                # 桌面 crate 另有 7 个，需要完整的 Tauri 链接环境）
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 ```
@@ -98,7 +104,7 @@ Authorization: Bearer {{token}}
 
 ## 桌面端（Tauri）
 
-Vue 3 + CodeMirror 6 + Tauri 2 桌面应用，提供三栏布局（编辑器 | 请求 | 响应）、行内执行按钮、JSON 树查看器、环境变量编辑器等。
+Vue 3 + CodeMirror 6 + Tauri 2 桌面应用，提供三栏布局（编辑器 | 请求 | 响应）、行内执行按钮、JetBrains 风格 Console 输出、环境变量编辑器等。
 
 ### 前置要求
 
@@ -151,7 +157,7 @@ pnpm tauri:build    # 输出到仓库根目录 target/release/bundle/（src-taur
 
 ```bash
 cd apps/desktop
-pnpm test           # 运行 Vitest（101 tests / 8 suites）
+pnpm test           # 运行 Vitest（443 tests / 27 files）
 ```
 
 ## Web 服务
@@ -177,6 +183,27 @@ HTTP_WEB_ADDR=0.0.0.0:8080 HTTP_WEB_TOKEN=s3cret \
 | `GET` | `/openapi.json` | OpenAPI 3.1 规范 |
 | `GET` | `/docs/` | Swagger UI |
 
+`/execute`（及 `/sse/execute`）接受 `X-Variables` 头：环境变量表 `{ "name": "value" }` 的 JSON，
+经 base64url（无填充）编码后传入，用于 `{{var}}` 替换；缺省时未定义的变量原样发送。
+
+请求走完整的执行流程：`< file` 请求体、前置脚本 `< {% … %}`、JSONPath 循环的每次迭代、响应处理脚本
+`> {% … %}` / `> file.js`、`>>` / `<>` 输出。返回的 JSON 在响应本身（`status` / `headers` / `body` …）之外还有：
+
+| 字段 | 内容 |
+|---|---|
+| `header_list` | `[[名称, 值], …]`，保持线上顺序并保留重复的响应头（`headers` 对象里重名只留最后一个） |
+| `request` | 实际发出的请求（`method` / `url` / `headers` / `body`） |
+| `script` | 响应脚本的 `tests`（`client.test` 结果）/ `logs`（`client.log`）/ `diagnostics`（脚本错误与断言失败） |
+| `files_written` | `>>` / `>>!` / `<>` 写出的文件 |
+| `iterations` | 循环请求里更早的各次迭代（顶层字段是最后一次） |
+
+同一个服务进程内的请求共用 `client.global` 与 cookie 罐：登录接口的响应脚本里
+`client.global.set("token", …)` 或 `Set-Cookie` 会被后续请求带上。
+
+环境变量 `HTTP_WEB_BASE_DIR` 指定 `< file` / `> file.js` / `>>` / `<>` 相对路径的基准目录（默认进程工作目录）。
+⚠️ 因此 `/execute` 能读写服务端文件、读取服务进程的环境变量（`{{$env.NAME}}`）、执行请求里附带的脚本 —— 与 `< file` 读取本地文件一样，
+这个服务只应暴露给可信调用方（本机或带 token 的内网），不要直接暴露到公网。
+
 配置 `HTTP_WEB_TOKEN` 后，除 `/healthz` 外的所有路由需携带 `Authorization: Bearer <token>`。
 
 ### 调用示例
@@ -188,14 +215,21 @@ curl -X POST http://localhost:8080/execute \
   --data-binary $'GET http://example.com/api\n'
 ```
 
-## Docker 部署
+## Docker 部署（待验证）
+
+仓库根目录的 [Dockerfile](./Dockerfile) 此前不可构建，已修复三处问题：
+
+- 补 `COPY apps/desktop/src-tauri/`：它是 Cargo workspace 成员，缺少时 `cargo build` 阶段即报 `failed to load manifest for workspace member apps/desktop/src-tauri`；
+- builder 镜像安装 `clang libclang-dev`：rquickjs `bindgen` 构建需要 libclang；
+- 构建命令限定为 `cargo build --release --locked --bin http-client-pro-web`，不再连带编译桌面 crate。
+
+⚠️ 修复只做过清单层面的核对，**尚未完整构建出镜像**；CI（[ci.yml](./.github/workflows/ci.yml) / [package.yml](./.github/workflows/package.yml)）也仍没有 Docker 构建或发布任务。
+
+Web 端直接以二进制方式运行即可：
 
 ```bash
-docker build -t http-client-pro .
-docker run -p 8080:8080 -e HTTP_WEB_TOKEN=s3cret http-client-pro
+cargo run -p http-web --bin http-client-pro-web    # 或 ./target/release/http-client-pro-web
 ```
-
-镜像内置 `HEALTHCHECK`，每 30s 探测 `/healthz`。
 
 ## MCP Server
 
@@ -214,13 +248,41 @@ HTTP_MCP_TIER=high_risk_write cargo run -p http-mcp --bin http-client-pro-mcp
 | Tier | 允许操作 |
 |---|---|
 | `read_only` | 仅 `list_requests`，不执行任何请求 |
-| `safe_write` | `list_requests` + 执行 GET/HEAD/OPTIONS |
+| `safe_write` | `list_requests` + 执行 GET/HEAD/OPTIONS（拒绝带 `X-HTTP-Method-Override` / `X-Method-Override` / `X-HTTP-Method` 头的请求） |
 | `high_risk_write` | 全部 HTTP method |
 
 MCP 工具：
 
 - **`list_requests`** — 解析 `.http` 源码，返回请求列表（index / name / method / target）
-- **`run_request`** — 执行指定请求，支持环境变量注入与 `{{var}}` 替换
+- **`run_request`** — 执行指定请求（`request` 参数为 `### name` 或 1-based 索引，缺省为第一个），
+  `env` 参数注入环境变量做 `{{var}}` 替换。请求里的前置脚本 `< {% … %}`、响应处理脚本 `> {% … %}` / `> file.js`、
+  `>>` / `<>` 输出与 JSONPath 循环都会执行。返回文本按迭代给出：
+
+  ```text
+  === Iteration 1 of 3 ===            # 仅循环请求出现
+  Status: 200
+  URL: https://api.example.com/items
+  Elapsed: 123 ms
+  Headers:
+  Content-Type: application/json
+
+  Body:
+  {"ok": true}
+
+  Tests:
+  PASS login ok
+  FAIL has items: expected a non-empty list
+
+  Script output:
+  hi from script
+  Script errors:
+  - ReferenceError: foo is not defined
+  Files written:
+  - /work/responses/items-1.json
+  ```
+
+  前置脚本调用 `client.exit()` 时请求不会发出，工具返回错误。同一 MCP 进程内的调用共用 `client.global` 与 cookie 罐
+  （登录接口的响应脚本里 `client.global.set("token", …)`，之后的请求即可使用 `{{token}}`）。
 
 ### 客户端配置
 
@@ -246,7 +308,7 @@ MCP 工具：
 | HTTP 客户端 | reqwest（rustls-tls） |
 | URL 处理 | percent-encoding（非 ASCII 编码、已编码不二次编码） |
 | JSON | serde / serde_json |
-| JS 引擎 | rquickjs（QuickJS 绑定，ES5.1 响应脚本沙箱） |
+| JS 引擎 | rquickjs（QuickJS 绑定，前置 / 响应脚本沙箱） |
 | Web 框架 | axum 0.8 + tower-http |
 | MCP SDK | rmcp 3.x |
 | 前端框架 | Vue 3.5 + Pinia + TypeScript |
@@ -263,28 +325,68 @@ MCP 工具：
 - **lexer** — 词法分析（spec 第 2 章）：`Separator`、`Comment`、`Content`、`Indented`
 - **parser** — 递归下降文法分析（spec 第 3 章），产出 `RequestsFile` AST，带错误恢复
 - **execute** — 执行管线（spec 第 4 章）：变量替换 → 编码 → 空白修剪 → multipart 拼装 → URL 构建
-- **dispatch** — reqwest 发送 + 响应捕获（status / headers / body / 耗时）
-- **handler** — QuickJS 沙箱执行响应脚本 `> {% ... %}`，暴露 `client.global`、`response.*`、`assert` API
+- **dispatch** — reqwest 发送 + 响应捕获（status / headers / body / 耗时 / HTTP 版本）
+- **handler** — QuickJS 沙箱执行前置脚本 `< {% ... %}` 与响应脚本 `> {% ... %}`，暴露 `client.test` / `client.global` / `client.variables` / `console` / `request.*` / `response.*` / `crypto` / `assert` API
+- **dynamic** — 内置动态变量（`$uuid` / `$timestamp` / `$random.*` / `$env.NAME` …），请求替换与脚本共用
+- **runner** — 全文件顺序执行 + 测试汇总（CLI）
+- **run** — 单请求的完整执行（`< file` → 前置脚本 → 循环 → 响应脚本 → `>>` / `<>`），桌面 / Web / MCP 共用；`GlobalStore` 保存会话级 `client.global`
 - **env** — 环境变量替换 `{{var}}`，保留未定义变量原文 + 诊断
 
-### 响应处理脚本 API
+### 请求脚本 API
 
-```javascript
+前置脚本（`< {% ... %}`，请求发出前执行）与响应处理脚本（`> {% ... %}`，收到响应后执行）在桌面、CLI、Web、MCP
+使用同一个 QuickJS 沙箱与同一套对象，API 与 JetBrains HTTP Client 对齐（spec 标注为 ES5.1，引擎本身支持
+`const` / 箭头函数 / 模板字符串等 ES6 语法）：
+
+```http
+< {%
+  // 只作用于本次请求的变量。替换在脚本执行之后进行，所以请求里的 {{nonce}} 会被改写
+  request.variables.set("nonce", String(Date.now()));
+  var id = request.templateValue(0);           // {{$.clients..id}} 本次迭代取到的值
+  console.log("about to send", request.method, request.url, request.headers["Content-Type"]);
+  // 给当前请求及其后的请求加一个头（值为 null 表示移除；请求自己声明的同名头优先）
+  client.global.headers.set("X-Client", "pro");
+  // client.exit();                            // 中止：本次请求不再发出
+%}
+
+POST http://{{host}}/api/items?nonce={{nonce}}
+
+{ "id": "{{id}}" }
+
 > {%
-  // 全局变量（跨请求持久化）
-  client.global.set("token", response.body.token);
-  client.global.get("token");
-  client.log("debug message");
+  const token = response.body.token;
+  client.global.set("token", token);
 
   // response 对象
-  response.status;                    // number
-  response.body;                      // string | object（JSON 自动解析）
-  response.headers.value("Content-Type");  // 大小写不敏感
+  response.status;                          // number
+  response.body;                            // JSON（Content-Type 含 json 时自动解析）或 string
+  response.contentType.mimeType;            // 还有 .charset / .boundary
+  response.headers.value("Content-Type");   // 大小写不敏感，取不到返回 undefined；valueOf 是别名
+  response.headers.valuesOf("Set-Cookie");  // 重复的响应头逐个取出
 
-  // 断言
+  // 测试：结果汇总到 CLI 输出、桌面 Console 与请求面板、Web / MCP 返回值
+  client.test("login ok", function () {
+    client.assert(response.status === 200, "status " + response.status);
+    client.assert(token, "no token");
+  });
+  // 不属于某个测试的断言：失败计入脚本错误
   assert(response.status === 200, "auth failed");
 %}
 ```
+
+| 类别 | API |
+|---|---|
+| 变量（四个作用域） | 同名时优先级从高到低：环境变量 > `client.global.set(name, value)`（另有 `get` / `isEmpty` / `clear` / `clearAll` / `all`）> 文件内变量 `@name = value` > `request.variables.set(name, value)`。统一入口 `client.variables.environment` / `.global` / `.file` / `.request`，均可 `get(name)`；`.global`、`.request` 就是 `client.global`、`request.variables` |
+| 请求 | `request.method` / `url` / `headers[...]`（普通对象）/ `body.tryGetSubstituted()` / `iteration()` / `templateValue(i)` / `environment.get(name)` / `variables.get(name)` |
+| 动态变量 | 与请求里一样直接当 JS 值用，每次读取生成新值：`$uuid`、`$timestamp`、`$isoTimestamp`、`$randomInt`、`$random.uuid`、`$random.email`、`$random.integer(from, to)`、`$random.float(from, to)`、`$random.alphabetic(n)`、`$random.alphanumeric(n)`、`$random.hexadecimal(n)`、`$env.NAME`（进程环境变量）、`$projectRoot`、`$historyFolder` |
+| 输出与测试 | `client.log(...)`、`console.log / info / debug / warn / error(...)`（同一个输出通道）、`client.test(name, fn)`、`client.assert(cond, msg)`、`assert(cond, msg)` |
+| 全局 header | `client.global.headers.set(name, value)`：前置脚本里设置时作用于当前请求及其后的请求，响应脚本里设置时作用于其后的请求；只在同一次运行内有效 |
+| 流程 | `client.exit()`：前置脚本里调用则请求不发出；响应脚本里调用则结束本次运行（剩余迭代与请求不再执行） |
+| 工具 | `crypto.md5() / sha1() / sha256() / sha512()` 与 `crypto.hmac.<algo>().withTextSecret(s)` 的链式哈希：`.updateWithText(t)` / `.updateWithBase64(b)` → `.digest().toHex()` / `.toBase64()`；`jsonPath(obj, expr)` |
+| 外部脚本 | `> ./handler.js` 引用外部脚本；脚本里可 `import { … } from "./util.js"`（内嵌脚本相对于 `.http` 文件所在目录，外部脚本相对于其自身目录） |
+
+动态变量在请求里的写法是 `{{$uuid}}`、`{{$random.integer(1, 6)}}`、`{{$env.HOME}}`。
+`client.global` 的作用范围：CLI 为一次 `run` 调用（全文件），桌面 App 与 MCP 为当前进程（会话），Web 为服务进程。
 
 ## 文档
 

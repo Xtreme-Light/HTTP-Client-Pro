@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, watch } from 'vue';
-import { useWorkspaceStore, type FileEntry } from '../stores/workspace';
+import { useWorkspaceStore, type FileEntry, type WorkspaceRoot } from '../stores/workspace';
 import { getFs } from '../lib/backend/fs';
+import { relocatePath } from '../lib/path';
 import {
   FILE_SORT_FIELDS,
   loadFileSort,
@@ -41,8 +42,15 @@ const newDirName = ref('');
 const showRename = ref(false);
 const renameOldPath = ref('');
 const renameNewName = ref('');
+/** 重命名目标是否为目录 — 目录不参与扩展名补全 */
+const renameIsDir = ref(false);
 
 const roots = computed(() => workspaceStore.roots);
+
+/** 根目录在磁盘上的目录名 — 根的显示名可能是别名（如 Default），重命名时要拿真实目录名 */
+function rootDirName(root: WorkspaceRoot): string {
+  return root.path.split('/').pop() || root.name;
+}
 
 /** 应用当前排序方式后的目录缓存 — 渲染树时统一走这份数据 */
 const sortedDirCache = computed(() => {
@@ -232,28 +240,64 @@ async function confirmNewDir() {
   }
 }
 
-function startRename(path: string, name: string) {
+function startRename(path: string, name: string, isDir = false) {
   renameOldPath.value = path;
   renameNewName.value = name;
+  renameIsDir.value = isDir;
   showRename.value = true;
   closeContextMenu();
 }
 
+/** 文件名中的扩展名（含点）；没有则为空串 */
+function extensionOf(name: string): string {
+  const m = /\.[^./\\]+$/.exec(name);
+  return m ? m[0] : '';
+}
+
+/**
+ * 重命名后的新名字 — 与「新建文件」的约定一致：文件没写扩展名时沿用原扩展名。
+ * 只输 `login` 是把 `Untitled.http` 改成 `login.http`，而不是把扩展名弄丢。
+ */
+function resolvedRenameName(newName: string): string {
+  if (renameIsDir.value || extensionOf(newName)) return newName;
+  return newName + extensionOf(renameOldPath.value.split('/').pop() ?? '');
+}
+
+/** 新名字是否与同目录下另一个条目重名（不区分大小写） */
+async function renameTargetExists(parentPath: string, oldPath: string, newName: string): Promise<boolean> {
+  const entries = await fs!.listDir(parentPath).catch(() => [] as FileEntry[]);
+  return entries.some((e) => e.path !== oldPath && e.name.toLowerCase() === newName.toLowerCase());
+}
+
 async function confirmRename() {
   if (!fs || !renameNewName.value.trim()) return;
-  const newName = renameNewName.value.trim();
-  const parentPath = renameOldPath.value.substring(0, renameOldPath.value.lastIndexOf('/'));
+  const oldPath = renameOldPath.value;
+  const newName = resolvedRenameName(renameNewName.value.trim());
+  const parentPath = oldPath.substring(0, oldPath.lastIndexOf('/'));
   const newPath = `${parentPath}/${newName}`;
+  // 重命名只改名字：带分隔符会变成移动文件（`../x` 甚至移出工作区）
+  if (newName.includes('/') || newName.includes('\\')) {
+    alert('重命名失败：名称不能包含路径分隔符');
+    return;
+  }
+  if (newPath === oldPath) {
+    showRename.value = false;
+    return;
+  }
   try {
-    await fs.renamePath(renameOldPath.value, newPath);
-    for (const [dirPath] of dirCache.value) {
-      if (dirPath === parentPath) {
-        dirCache.value.delete(dirPath);
-        if (expandedDirs.value.has(dirPath)) {
-          await loadDir(dirPath);
-        }
-      }
+    // rename 会直接替换同名目标（内容被覆盖且无法恢复），动手前先拦下
+    if (await renameTargetExists(parentPath, oldPath, newName)) {
+      alert(`重命名失败：${newName} 已存在`);
+      return;
     }
+    await fs.renamePath(oldPath, newPath);
+    // 目录重命名：展开状态跟随新路径，否则树刷新后会变回折叠
+    expandedDirs.value = new Set(
+      [...expandedDirs.value].map((p) => relocatePath(p, oldPath, newPath) ?? p),
+    );
+    // 已打开的标签页 / 工作区根 / 请求集合都要跟着新路径走
+    workspaceStore.syncRenamedPath(oldPath, newPath);
+    workspaceStore.notifyFsChange();
     showRename.value = false;
   } catch (e) {
     alert(`Failed to rename: ${e instanceof Error ? e.message : String(e)}`);
@@ -269,8 +313,12 @@ async function confirmDelete(path: string, isDir: boolean) {
   }
   try {
     await fs.deleteFile(path);
-    const parentPath = path.substring(0, path.lastIndexOf('/'));
-    await refreshDir(parentPath);
+    // 已保存的标签页随之关闭；有未保存修改的保留（保存时文件会被重新创建）
+    workspaceStore.forgetDeletedPath(path);
+    expandedDirs.value = new Set(
+      [...expandedDirs.value].filter((p) => p !== path && !p.startsWith(`${path}/`)),
+    );
+    workspaceStore.notifyFsChange();
     closeContextMenu();
   } catch (e) {
     alert(`Failed to delete: ${e instanceof Error ? e.message : String(e)}`);
@@ -326,7 +374,7 @@ watch(() => workspaceStore.fsRevision, () => { void refreshTree(); });
         <div
           class="tree-node root-node"
           @click="toggleDir(root.path)"
-          @contextmenu="onContextMenu($event, { name: root.name, path: root.path, isDir: true })"
+          @contextmenu="onContextMenu($event, { name: rootDirName(root), path: root.path, isDir: true })"
         >
           <span class="toggle">
             {{ expandedDirs.has(root.path) ? '▼' : '▶' }}
@@ -363,7 +411,7 @@ watch(() => workspaceStore.fsRevision, () => { void refreshTree(); });
     >
       <button class="menu-item" @click="startNewFile(contextMenu.path, contextMenu.isDir)">新建文件</button>
       <button class="menu-item" @click="startNewDir(contextMenu.path, contextMenu.isDir)">新建文件夹</button>
-      <button class="menu-item" @click="startRename(contextMenu.path, contextMenu.name)">重命名</button>
+      <button class="menu-item" @click="startRename(contextMenu.path, contextMenu.name, contextMenu.isDir)">重命名</button>
       <button class="menu-item danger" @click="confirmDelete(contextMenu.path, contextMenu.isDir)">删除</button>
     </div>
 

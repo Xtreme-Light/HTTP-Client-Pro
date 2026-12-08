@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { looksLikeCurl, curlToHttp, shellSplit, composeCurlPasteInsertion } from './curl-to-http';
+import { splitRequests } from '../parse';
 
 const EXAMPLE_CURL = [
   'curl --url `https://ug.baidu.com/mcp/pc/pcsearch` \\',
@@ -194,3 +195,57 @@ describe('composeCurlPasteInsertion', () => {
     expect(composeCurlPasteInsertion('', '### Next\nGET http://b', block)).toBe(block + '\n');
   });
 });
+
+describe('curlToHttp — 文件请求体与表单上传', () => {
+  // 回归：以前 `-d @file` 的 `@` 被当成正文，`-F` 被整个丢弃
+  it('-d @file → `< file` 请求体', () => {
+    const out = curlToHttp("curl -X POST 'http://example.com/api/add' -d @./input.json");
+    const lines = out.split('\n');
+    expect(lines).toContain('POST http://example.com/api/add');
+    expect(lines[lines.length - 2]).toBe('');
+    expect(lines[lines.length - 1]).toBe('< ./input.json');
+  });
+
+  it('-d @- 是标准输入，不是文件', () => {
+    const out = curlToHttp('curl http://example.com -d @-');
+    expect(out).not.toContain('< -');
+    expect(out.endsWith('@-')).toBe(true);
+  });
+
+  it('-F 生成 multipart/form-data 请求体', () => {
+    const out = curlToHttp([
+      "curl 'http://example.com/api/upload' \\",
+      "  -H 'Accept: */*' \\",
+      "  -F 'text=hello' \\",
+      "  -F 'file_to_send=@./input.txt;type=text/plain' \\",
+      "  -F 'note=<./notes.txt'",
+    ].join('\n'));
+    const lines = out.split('\n');
+    expect(lines).toContain('POST http://example.com/api/upload');
+    expect(lines).toContain('Accept: */*');
+    expect(lines).toContain('Content-Type: multipart/form-data; boundary=WebAppBoundary');
+    expect(out).toContain('--WebAppBoundary\nContent-Disposition: form-data; name="text"\n\nhello\n');
+    expect(out).toContain(
+      'Content-Disposition: form-data; name="file_to_send"; filename="input.txt"\nContent-Type: text/plain\n\n< ./input.txt\n',
+    );
+    expect(out).toContain('Content-Disposition: form-data; name="note"\n\n< ./notes.txt\n');
+    expect(out.trimEnd().endsWith('--WebAppBoundary--')).toBe(true);
+    // 结果必须能被请求块解析器认出来
+    const blocks = splitRequests(out);
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0].method).toBe('POST');
+    expect(blocks[0].body).toContain('--WebAppBoundary');
+    expect(blocks[0].bodyFileRef).toBeNull();
+  });
+
+  it('-F 自带的 Content-Type 被生成的 boundary 取代', () => {
+    const out = curlToHttp(
+      "curl 'http://example.com/u' -H 'Content-Type: multipart/form-data; boundary=from-curl' -F 'a=1'",
+    );
+    // 头部的 `#` 注释保留原命令，只看生成的请求行
+    const request = out.split('\n').filter((l) => !l.startsWith('#'));
+    expect(request).toContain('Content-Type: multipart/form-data; boundary=WebAppBoundary');
+    expect(request.filter((l) => l.toLowerCase().startsWith('content-type'))).toHaveLength(1);
+  });
+});
+

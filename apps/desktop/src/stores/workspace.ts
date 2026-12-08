@@ -1,8 +1,9 @@
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
 import { useRequestStore } from './request';
+import { useRequestsStore } from './requests';
 import { useSettingsStore } from './settings';
-import { normalizePath } from '../lib/path';
+import { normalizePath, relocatePath } from '../lib/path';
 import { getExample } from '../lib/examples';
 import { getFs } from '../lib/backend/fs';
 
@@ -52,6 +53,11 @@ const UNTITLED_RE = /^untitled-\d+$/;
 /** 是否为未命名临时标签页路径 */
 export function isUntitledPath(path: string): boolean {
   return UNTITLED_RE.test(path);
+}
+
+/** path 是否就是 target 或位于 target 目录之下（两侧均为已规范化的正斜杠路径） */
+function isSelfOrUnder(path: string, target: string): boolean {
+  return path === target || path.startsWith(`${target}/`);
 }
 
 export const useWorkspaceStore = defineStore('workspace', () => {
@@ -366,6 +372,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const fileName = await uniqueUntitledName(dir, tab.name);
       const fullPath = `${dir}/${fileName}`;
       await fs.writeFile(fullPath, tab.content);
+      // 落盘前按临时路径登记的请求改挂到正式文件上，历史不落单
+      useRequestsStore().relocateFile(tab.path, fullPath);
       // 先打开新文件标签再关闭临时标签，保持激活焦点不跳动；
       // 转正属于替换而非新增，跳过容量淘汰，避免"保存未命名标签反而挤掉别的标签"
       await openFile(fullPath, fileName, tab.content, { skipCapacity: true });
@@ -380,6 +388,60 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     markTabClean(tab.path);
     notifyFsChange();
     return true;
+  }
+
+  /**
+   * 磁盘上的文件 / 目录被重命名或移动后调用 — 让所有以路径为身份的状态跟随新路径：
+   * 已打开的标签页（目录下的子文件一并改写，内容与未保存标记都保留）、激活标签、
+   * 工作区根目录，以及请求集合里按「文件路径 + 块名」登记的身份键。
+   * 不碰磁盘，由执行重命名的一方在磁盘操作成功后调用。
+   */
+  function syncRenamedPath(oldPath: string, newPath: string): void {
+    const from = normalizePath(oldPath);
+    const to = normalizePath(newPath);
+
+    for (const tab of tabs.value) {
+      if (tab.type !== 'file') continue;
+      const next = relocatePath(tab.path, from, to);
+      if (next === null) continue;
+      const wasActive = normalizePath(activeTabPath.value ?? '') === normalizePath(tab.path);
+      // 被重命名的条目本身要换显示名；目录下的子文件只是换了目录
+      const isRenamedEntry = normalizePath(tab.path) === from;
+      tab.path = next;
+      if (isRenamedEntry) tab.name = next.split('/').pop() || next;
+      if (wasActive) {
+        activeTabPath.value = next;
+        try { localStorage.setItem(CURRENT_FILE_KEY, next); } catch { /* */ }
+      }
+    }
+
+    let rootsChanged = false;
+    for (const root of roots.value) {
+      const next = relocatePath(root.path, from, to);
+      if (next === null) continue;
+      // 显示名取自目录名时跟随新目录名；别名（如 Default）保持不变
+      if (root.name === root.path.split('/').pop()) root.name = next.split('/').pop() || next;
+      root.path = next;
+      rootsChanged = true;
+    }
+    if (rootsChanged) persist();
+
+    useRequestsStore().relocateFile(from, to);
+  }
+
+  /**
+   * 磁盘上的文件 / 目录被删除后调用 — 关闭其下已保存（干净）的标签页。
+   * 有未保存修改的标签页保留：内容只在内存里，关掉就没了；用户保存时文件会被重新创建。
+   * 根目录本身被删除时从工作区列表移除，避免侧栏留一个打不开的根。
+   */
+  function forgetDeletedPath(path: string): void {
+    const target = normalizePath(path);
+    for (const tab of tabs.value.filter((t) => t.type === 'file' && isSelfOrUnder(t.path, target))) {
+      if (!tab.isDirty) closeTab(tab.path);
+    }
+    for (const root of roots.value.filter((r) => isSelfOrUnder(normalizePath(r.path), target))) {
+      removeRoot(root.id);
+    }
   }
 
   /** 保存当前现场（已打开的标签页及其内容 / 激活标签）— 程序退出时调用 */
@@ -450,6 +512,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     openFile, closeTab, switchTab, updateActiveContent,
     markDirty, markClean, markTabClean, getTab, openSettings, openExample,
     createUntitledTab, saveTab, resolveEviction,
+    syncRenamedPath, forgetDeletedPath,
     saveSession, restoreSession,
   };
 });

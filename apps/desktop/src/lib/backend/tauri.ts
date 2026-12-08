@@ -27,12 +27,22 @@ export class TauriAdapter implements BackendAdapter {
   }
 
   async execute(source: string, opts?: ExecuteOptions): Promise<DispatchResponse> {
-    const res = await this.invokeFn('execute_http', { source, saveDir: opts?.saveDir ?? null });
+    const res = await this.invokeFn('execute_http', {
+      source,
+      saveDir: opts?.saveDir ?? null,
+      variables: opts?.variables ?? null,
+      baseDir: opts?.baseDir ?? null,
+    });
     return res as DispatchResponse;
   }
 
   async *executeStream(source: string, opts?: ExecuteOptions): AsyncIterable<ExecuteEvent> {
-    const res = await this.invokeFn('execute_http', { source, saveDir: opts?.saveDir ?? null });
+    const res = await this.invokeFn('execute_http', {
+      source,
+      saveDir: opts?.saveDir ?? null,
+      variables: opts?.variables ?? null,
+      baseDir: opts?.baseDir ?? null,
+    });
     yield { type: 'done', response: res as DispatchResponse };
   }
 }

@@ -375,6 +375,43 @@ GET <BASE>/two
     second.assert_hits(0);
 }
 
+// --- `client.exit()` in a pre-request script ---
+
+#[tokio::test]
+async fn client_exit_in_pre_request_script_skips_that_request() {
+    // 回归：以前只有响应处理器之后的 exit() 被检查，前置脚本里调用时
+    // 当前请求照样发出，后面的请求也继续跑
+    let server = MockServer::start();
+    let gated = server.mock(|when, then| {
+        when.method(Method::GET).path("/gated");
+        then.status(200);
+    });
+    let later = server.mock(|when, then| {
+        when.method(Method::GET).path("/later");
+        then.status(200);
+    });
+    let tmp = tempfile::tempdir().unwrap();
+
+    let src = "\
+### gated
+< {%
+    client.exit()
+%}
+GET <BASE>/gated
+
+### later
+GET <BASE>/later
+"
+    .replace("<BASE>", &server.base_url());
+
+    let report = run(&src, Environment::new(), tmp.path()).await;
+
+    gated.assert_hits(0);
+    later.assert_hits(0);
+    assert_eq!(report.requests.len(), 1);
+    assert!(report.requests[0].iterations.is_empty());
+}
+
 // --- P7-14: `>>` / `>>!` land next to the run's base directory ---
 
 #[tokio::test]
@@ -548,4 +585,42 @@ X-From-Script: {{flag}}
         "{\"ok\":true}"
     );
     hit.assert_hits(1);
+}
+
+// --- client.global.headers.set carries over to the next request of a file ---
+
+#[tokio::test]
+async fn global_header_set_by_a_handler_reaches_the_next_request() {
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(Method::GET).path("/login");
+        then.status(200).body("ok");
+    });
+    // Only matches when the header set by the first handler is on the wire.
+    let second = server.mock(|when, then| {
+        when.method(Method::GET)
+            .path("/me")
+            .header("X-Session", "s1");
+        then.status(200).body("profile");
+    });
+    let tmp = tempfile::tempdir().unwrap();
+
+    let src = "\
+### login
+GET <BASE>/login
+
+> {%
+    client.global.headers.set(\"X-Session\", \"s1\")
+%}
+
+### me
+GET <BASE>/me
+"
+    .replace("<BASE>", &server.base_url());
+
+    let report = run(&src, Environment::new(), tmp.path()).await;
+
+    assert_eq!(report.requests.len(), 2);
+    assert_eq!(report.requests[1].iterations[0].status, 200);
+    second.assert_hits(1);
 }

@@ -13,6 +13,8 @@ cd "$DEPS_DIR"
 
 echo "==> 下载开发包..."
 # 递归获取所有 -dev 依赖
+# 排除项里的 -common$ 只跳过 *-common 数据包：写成裸的 common 会把
+# libxkbcommon-dev 一起筛掉，导致 gtk+-3.0.pc 的依赖不满足、整套 GTK 校验 MISSING。
 apt-cache depends --recurse --no-recommends --no-suggests --no-conflicts \
     --no-breaks --no-replaces --no-enhances --no-pre-depends \
     libglib2.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev \
@@ -20,7 +22,7 @@ apt-cache depends --recurse --no-recommends --no-suggests --no-conflicts \
     2>/dev/null \
     | grep '^\w' \
     | grep -E '\-dev$|lib.*-dev' \
-    | grep -vi 'doc\|dbg\|common\|tools\|aspell\|hunspell\|hyphen\|mythes\|fortran' \
+    | grep -viE 'doc|dbg|-common$|tools|aspell|hunspell|hyphen|mythes|fortran' \
     | sort -u > /tmp/tauri-pkgs.txt
 
 xargs apt-get download < /tmp/tauri-pkgs.txt
@@ -74,10 +76,22 @@ EOF
 
 echo "==> 验证 pkg-config..."
 export PKG_CONFIG_PATH="$PKG_DIR:$SYSROOT/usr/share/pkgconfig"
+missing=0
 for pc in gobject-2.0 glib-2.0 gtk+-3.0 webkit2gtk-4.1 libsoup-3.0 librsvg-2.0 xkbcommon; do
     echo -n "  $pc: "
-    pkg-config --exists "$pc" && echo "OK" || echo "MISSING"
+    if pkg-config --exists "$pc"; then
+        echo "OK"
+    else
+        echo "MISSING"
+        missing=1
+    fi
 done
+
+# 任一依赖缺失时 Tauri 一定编不过 — 以失败退出，不要报「完成」
+if [ "$missing" -ne 0 ]; then
+    echo "✗ 依赖缺失（见上方 MISSING 项），Tauri 构建会失败" >&2
+    exit 1
+fi
 
 echo ""
 echo "✓ 完成！运行: source apps/desktop/src-tauri/tauri-env.sh && pnpm tauri dev"

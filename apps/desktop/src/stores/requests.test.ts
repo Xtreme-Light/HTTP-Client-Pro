@@ -309,3 +309,53 @@ describe('requests store — notice / load / clear', () => {
     expect(localStorage.getItem('http-client-pro:requests')).toBeNull();
   });
 });
+
+describe('requests store — relocateFile', () => {
+  it('rewrites filePath and identityKey under the renamed path and persists', () => {
+    const s = useRequestsStore();
+    s.startRun(meta());
+    s.startRun(meta({ identityKey: '/dir/x.http::#0', name: null, filePath: '/dir/x.http' }));
+    s.startRun(meta({ identityKey: '/other.http::y', name: 'y', filePath: '/other.http' }));
+
+    expect(s.relocateFile('/dir', '/dir-renamed')).toBe(1);
+
+    // 最近登记的在前；目录下文件的请求整体改挂，其余不动
+    expect(s.entries.map((e) => [e.filePath, e.identityKey])).toEqual([
+      ['/other.http', '/other.http::y'],
+      ['/dir-renamed/x.http', '/dir-renamed/x.http::#0'],
+      ['/a.http', '/a.http::登录'],
+    ]);
+    const stored = JSON.parse(localStorage.getItem('http-client-pro:requests')!);
+    expect(stored[1].filePath).toBe('/dir-renamed/x.http');
+  });
+
+  it('treats the renamed file itself and a merely-similarly named file differently', () => {
+    const s = useRequestsStore();
+    s.startRun(meta({ identityKey: '/untitled-1::x', name: null, filePath: '/untitled-1' }));
+    s.startRun(meta({ identityKey: '/untitled-10::x', name: null, filePath: '/untitled-10' }));
+
+    expect(s.relocateFile('/untitled-1', '/ws/Untitled.http')).toBe(1);
+    expect(s.entries.map((e) => e.filePath)).toEqual(['/untitled-10', '/ws/Untitled.http']);
+  });
+
+  it('does not touch entries without a file path', () => {
+    const s = useRequestsStore();
+    s.startRun(meta({ identityKey: '__untitled__::x', name: null, filePath: null }));
+
+    expect(s.relocateFile('__untitled__', '/ws/a.http')).toBe(0);
+    expect(s.entries[0].filePath).toBeNull();
+  });
+
+  it('leaves identityKey alone on legacy entries whose key does not start with filePath', () => {
+    const s = useRequestsStore();
+    s.startRun(meta());
+    // 旧版本写入的混合分隔符身份键与规范化后的 filePath 对不上
+    s.entries[0].identityKey = 'C:\\ws\\a.http::登录';
+    s.entries[0].filePath = 'C:/ws/a.http';
+
+    s.relocateFile('C:/ws/a.http', 'C:/ws/b.http');
+
+    expect(s.entries[0].filePath).toBe('C:/ws/b.http');
+    expect(s.entries[0].identityKey).toBe('C:\\ws\\a.http::登录');
+  });
+});

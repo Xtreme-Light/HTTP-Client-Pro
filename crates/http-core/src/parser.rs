@@ -48,6 +48,8 @@ impl Parser {
         let mut pending_tags: Vec<DocTag> = Vec::new();
         // A pre-request script (`< {% … %}`) appears before the request line.
         let mut pending_pre: Option<ResponseHandler> = None;
+        // `@name = value` declarations (layer `file`), file-scoped.
+        let mut variables: Vec<(String, String)> = Vec::new();
         while self.pos < self.lines.len() {
             match &self.lines[self.pos] {
                 Line::Separator { comment, .. } => {
@@ -57,6 +59,7 @@ impl Parser {
                 }
                 Line::Comment { text, .. } => {
                     let text = text.clone();
+                    record_file_variable(&mut variables, &text);
                     pending_tags.extend(parse_doc_tags(&text));
                     self.pos += 1;
                 }
@@ -66,6 +69,12 @@ impl Parser {
                 Line::Content { text, span } => {
                     let text = text.clone();
                     let span = *span;
+                    // `@name = value` declares a file variable, not a request.
+                    if parse_file_variable(&text).is_some() {
+                        record_file_variable(&mut variables, &text);
+                        self.pos += 1;
+                        continue;
+                    }
                     // `< {% … %}` opens a pre-request script, not a request.
                     if pending_pre.is_none() {
                         if let Some(rest) = script_open_rest(&text, "<") {
@@ -111,6 +120,7 @@ impl Parser {
         Ok(RequestsFile {
             requests,
             diagnostics,
+            variables,
         })
     }
 
@@ -137,8 +147,12 @@ impl Parser {
         self.pos += 1;
         let mut continuation: Vec<String> = Vec::new();
         while let Some(Line::Indented { text, .. }) = self.lines.get(self.pos) {
-            continuation.push(text.trim().to_string());
+            let text = text.clone();
             self.pos += 1;
+            if is_indented_comment(&text) {
+                continue;
+            }
+            continuation.push(text.trim().to_string());
         }
 
         let request_line = parse_request_line(&line_text, continuation, span)?;
@@ -199,16 +213,25 @@ impl Parser {
                     }
                     self.pos += 1;
                     let mut value_continuation = Vec::new();
+                    // A comment line between the folds of a header value is
+                    // not part of the value (spec 2.4: comments are allowed
+                    // inside the header section).
                     while let Some(Line::Indented { text: ct, .. }) = self.lines.get(self.pos) {
-                        value_continuation.push(ct.clone());
+                        let ct = ct.clone();
                         self.pos += 1;
+                        if is_indented_comment(&ct) {
+                            continue;
+                        }
+                        value_continuation.push(ct);
                     }
                     if let Some(h) = parse_header_field(text, value_continuation) {
                         headers.push(h);
                     }
                 }
-                Line::Indented { .. } => {
-                    // Stray continuation outside a header value; skip.
+                Line::Indented { text, .. } => {
+                    // Stray continuation outside a header value; a comment
+                    // is simply skipped, anything else is skipped too.
+                    let _ = text;
                     self.pos += 1;
                 }
             }
@@ -229,14 +252,10 @@ impl Parser {
             peek += 1;
         }
         if let Some(Line::Content { text, .. }) = self.lines.get(peek) {
-            // spec 3.2.3 `input-file-ref: '<' required-whitespace file-path`.
-            if let Some(rest) = text.strip_prefix('<') {
-                if rest.starts_with(char::is_whitespace) {
-                    let path = rest.trim_start().to_string();
-                    // Advance past any comments we peeked over, plus the file-ref line.
-                    self.pos = peek + 1;
-                    return Some(MessageBody::FileRef { path });
-                }
+            if let Some(path) = input_file_ref_path(text) {
+                // Advance past any comments we peeked over, plus the file-ref line.
+                self.pos = peek + 1;
+                return Some(MessageBody::FileRef { path });
             }
         }
 
@@ -250,18 +269,21 @@ impl Parser {
                     // Body terminators per spec 3.2.3 message-line:
                     // `< ` (input-file-ref starts a new body kind), `<> `,
                     // `> ` (response handler), `>>` (output redirect),
-                    // and `###` (separator, handled above).
-                    if text.starts_with("<> ")
-                        || text.starts_with("> ")
-                        || text.starts_with(">>")
-                        || text.starts_with('<')
-                    {
+                    // and `###` (separator, handled above). Only `<` +
+                    // whitespace is a terminator — `<root>` / `<!DOCTYPE`
+                    // are ordinary body lines (XML / HTML bodies).
+                    if is_input_file_ref(text) || is_trailer_start(text) {
                         break;
                     }
                     lines.push(text.clone());
                     self.pos += 1;
                 }
                 Line::Indented { indent, text, .. } => {
+                    // An indented comment is not body text (spec 2.4).
+                    if is_indented_comment(text) {
+                        self.pos += 1;
+                        continue;
+                    }
                     // For body mode, indented lines are NOT continuations —
                     // they are body lines with leading whitespace that must be
                     // preserved (spec 4.2.2 only trims the whole body, not
@@ -334,6 +356,10 @@ impl Parser {
                     // Lines before the first `--boundary` are stray — skip.
                 }
                 Line::Indented { indent, text, .. } => {
+                    if is_indented_comment(text) {
+                        self.pos += 1;
+                        continue;
+                    }
                     let mut full = String::new();
                     full.push_str(indent);
                     full.push_str(text);
@@ -385,8 +411,14 @@ impl Parser {
         let mut reference = None;
         let mut redirect = None;
         loop {
-            // Comments interleaved with trailers are insignificant (`//TIP …`).
-            while matches!(self.lines.get(self.pos), Some(Line::Comment { .. })) {
+            // Comments and blank lines interleaved with trailers are
+            // insignificant (`//TIP …`, or an empty line between `>> file`
+            // and the response handler). Without this the handler after a
+            // blank line was dropped and reported as a bogus request line.
+            while matches!(
+                self.lines.get(self.pos),
+                Some(Line::Comment { .. } | Line::Empty { .. })
+            ) {
                 self.pos += 1;
             }
             let Some(Line::Content { text, .. }) = self.lines.get(self.pos) else {
@@ -403,7 +435,7 @@ impl Parser {
                     });
                     continue;
                 }
-                if let Some(rest) = text.strip_prefix("> ") {
+                if let Some(rest) = after_marker(&text, ">") {
                     self.pos += 1;
                     handler = Some(ResponseHandler::FileRef {
                         path: rest.trim().to_string(),
@@ -419,7 +451,7 @@ impl Parser {
                 }
             }
             if reference.is_none() {
-                if let Some(rest) = text.strip_prefix("<> ") {
+                if let Some(rest) = after_marker(&text, "<>") {
                     self.pos += 1;
                     reference = Some(rest.trim().to_string());
                     continue;
@@ -482,6 +514,50 @@ fn script_open_rest<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
     rest.strip_prefix("{%")
 }
 
+/// spec 3.2.3 `input-file-ref: '<' required-whitespace file-path`.
+///
+/// Returns the file path when `text` is such a line. Only `<` followed by
+/// whitespace counts: `<root>`, `<?xml …?>`, `<!DOCTYPE html>` are ordinary
+/// body lines (XML / HTML bodies), not references.
+fn input_file_ref_path(text: &str) -> Option<String> {
+    let rest = text.strip_prefix('<')?;
+    rest.starts_with(char::is_whitespace)
+        .then(|| rest.trim_start().to_string())
+}
+
+/// An indented line that opens a comment. Spec 2.4: comments inside the
+/// request body "must start from the beginning of the line with or without
+/// indent", so a continuation line that is a comment never joins the request
+/// line, a header fold or the body. `text` is the content after the indent.
+fn is_indented_comment(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with('#') || text.starts_with("//")
+}
+
+/// Whether a content line opens a trailer section — response handler
+/// (`> {% … %}` / `> file.js`), response ref (`<> file`) or output redirect
+/// (`>> file`) — rather than body text.
+fn is_trailer_start(text: &str) -> bool {
+    script_open_rest(text, ">").is_some()
+        || after_marker(text, ">").is_some()
+        || after_marker(text, "<>").is_some()
+        || parse_output_redirect(text).is_some()
+}
+
+/// Text after `marker` when a whitespace character follows it — the spec's
+/// `required-whitespace` (a tab counts as well as a space) — with that
+/// whitespace trimmed.
+fn after_marker<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(marker)?;
+    rest.starts_with(char::is_whitespace)
+        .then(|| rest.trim_start())
+}
+
+fn is_input_file_ref(text: &str) -> bool {
+    text.strip_prefix('<')
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
 /// Parse a `>> path` / `>>! path` output-redirect line.
 fn parse_output_redirect(text: &str) -> Option<OutputRedirect> {
     let rest = text.strip_prefix(">>")?;
@@ -509,6 +585,31 @@ const TAG_NAMES: &[&str] = &[
     "timeout",
     "name",
 ];
+
+/// `@name = value` — a variable declared in the file itself. Both plain lines
+/// and `#` / `//` comment lines work. Names that are doc tags (`@name`,
+/// `@timeout`, …) are left to the tag scanner.
+fn parse_file_variable(text: &str) -> Option<(String, String)> {
+    let rest = text.trim_start().strip_prefix('@')?;
+    let name_len = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .count();
+    let (name, after) = rest.split_at(name_len);
+    if name.is_empty() || TAG_NAMES.contains(&name) {
+        return None;
+    }
+    let value = after.trim_start().strip_prefix('=')?.trim();
+    Some((name.to_string(), value.to_string()))
+}
+
+/// Store a declaration from `text`, replacing an earlier one of the same name.
+fn record_file_variable(variables: &mut Vec<(String, String)>, text: &str) {
+    if let Some((name, value)) = parse_file_variable(text) {
+        variables.retain(|(existing, _)| existing != &name);
+        variables.push((name, value));
+    }
+}
 
 /// Harvest `@tag [value]` occurrences from a comment's text.
 ///
@@ -845,7 +946,10 @@ fn find_header_ci<'a>(headers: &'a [HeaderField], name: &str) -> Option<&'a Head
 
 /// Extract the multipart boundary from a Content-Type value (spec 3.2.3.1).
 fn extract_multipart_boundary(content_type: &str) -> Option<String> {
-    let lower = content_type.to_lowercase();
+    // ASCII-only lowercasing: the keywords are ASCII, and `to_lowercase` can
+    // change byte lengths (`İ` → `i̇`), which would shift `idx` out of the
+    // original string and panic on the slice below.
+    let lower = content_type.to_ascii_lowercase();
     if !lower.contains("multipart/form-data") {
         return None;
     }
@@ -937,6 +1041,16 @@ mod tests {
         );
         assert_eq!(extract_multipart_boundary("multipart/form-data"), None);
         assert_eq!(extract_multipart_boundary("application/json"), None);
+    }
+
+    #[test]
+    fn multipart_boundary_after_non_ascii_parameter() {
+        // 回归：`İ` 小写后多出一个字节，`to_lowercase` 之后的下标不再对应原字符串 ——
+        // 以前这里要么切出错误的 boundary，要么在多字节字符中间切片直接 panic。
+        let value = "multipart/form-data; note=İ; boundary=€€";
+        assert_eq!(extract_multipart_boundary(value), Some("€€".to_string()));
+        let value = "multipart/form-data; note=İ; boundary=abcd";
+        assert_eq!(extract_multipart_boundary(value), Some("abcd".to_string()));
     }
 
     #[test]

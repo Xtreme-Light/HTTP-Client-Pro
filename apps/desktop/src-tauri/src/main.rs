@@ -14,6 +14,7 @@ use http_core::model::RequestTarget;
 use http_core::parser;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -145,30 +146,66 @@ fn ping() -> String {
     "ok".to_string()
 }
 
+/// `variables` 为前端当前选中环境的全部变量，用于 `{{var}}` 替换。
+/// 变量只存在于前端（localStorage），不随请求传过来的话这里只有空环境，
+/// `{{var}}` 会原样保留并发给服务器。
+fn env_from_variables(variables: Option<&HashMap<String, String>>) -> Environment {
+    let mut env = Environment::new();
+    if let Some(vars) = variables {
+        for (key, value) in vars {
+            env.set(key.as_str(), value.as_str());
+        }
+    }
+    env
+}
+
 /// 执行 `.http` 源码中的第一个请求 — 前端 `TauriAdapter.execute()` 调用。
 ///
-/// 返回与 http-web `POST /execute` 完全相同的 JSON 形状：
-/// `{ status, headers, body, elapsed_ms, url, http_version, content_length,
-/// binary, file_name, saved_path }`。
+/// 走完整的执行流程（`http_core::run`）：`< file` 引用、前置脚本
+/// `< {% … %}`、JSONPath 循环的每一次迭代、响应处理脚本 `> {% … %}`
+/// （`client.test` / `client.log` / 断言失败）、`>>` / `<>` 落盘。
 ///
-/// `save_dir` 为二进制响应（文件下载）的落盘目录，前端传入当前 `.http`
-/// 文件所在目录下的 `.http-history`；缺省时落到进程 CWD 的 `.http-history`。
+/// 返回与 http-web `POST /execute` 完全相同的 JSON 形状：
+/// `{ status, headers, header_list, body, elapsed_ms, url, http_version,
+/// content_length, binary, file_name, saved_path, request, script,
+/// files_written, [iterations] }` — 循环时顶层是最后一次迭代，更早的
+/// 迭代在 `iterations` 里。
+///
+/// - `save_dir`：二进制响应（文件下载）的落盘目录，前端传入当前 `.http`
+///   文件所在目录下的 `.http-history`；缺省时落到进程 CWD 的 `.http-history`。
+/// - `base_dir`：当前 `.http` 文件所在目录，`< file` / `> file.js` / `>>` /
+///   `<>` 的相对路径都相对它解析；缺省时用进程 CWD。
+/// - `globals`（托管状态）：本次 App 会话的 `client.global`，跨请求保持。
+/// - `dispatcher`（托管状态）：整个 App 共用一个，请求之间共用 cookie。
 #[tauri::command]
-async fn execute_http(source: String, save_dir: Option<String>) -> Result<Value, String> {
+async fn execute_http(
+    globals: tauri::State<'_, http_core::run::GlobalStore>,
+    dispatcher: tauri::State<'_, Dispatcher>,
+    source: String,
+    save_dir: Option<String>,
+    base_dir: Option<String>,
+    variables: Option<HashMap<String, String>>,
+) -> Result<Value, String> {
     let file = parser::parse_file(&source).map_err(|e| e.to_string())?;
-    let req = file
-        .requests
-        .into_iter()
-        .next()
-        .ok_or_else(|| "source contains no request".to_string())?;
-    let env = Environment::new();
-    let dispatcher = Dispatcher::new();
-    let res = dispatcher
-        .send(&req, &env, None)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(http_core::dispatch::response_to_wire(
-        &res,
+    if file.requests.is_empty() {
+        return Err("source contains no request".to_string());
+    }
+    let env = env_from_variables(variables.as_ref());
+    let runs = http_core::run::run_single(
+        &file,
+        None,
+        &env,
+        base_dir.as_deref().map(Path::new),
+        dispatcher.inner(),
+        Some(globals.inner()),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    if runs.is_empty() {
+        return Err(http_core::run::EXITED_BEFORE_SEND.to_string());
+    }
+    Ok(http_core::run::single_run_to_wire(
+        &runs,
         save_dir.as_deref().map(Path::new),
     ))
 }
@@ -320,9 +357,20 @@ fn create_dir(path: String) -> Result<(), String> {
     fs::create_dir(&path).map_err(|e| format!("Failed to create dir: {e}"))
 }
 
-/// 重命名文件或目录
+/// 重命名文件或目录 — 目标已存在时拒绝。
+///
+/// `std::fs::rename` 在 Unix 与 Windows 上都会直接替换已存在的目标文件：
+/// 不拦的话，把 a.http 改名成已存在的 b.http，b.http 的内容会无声丢失。
+/// 仅大小写不同的重命名指向同一个目录项，放行。
 #[tauri::command]
 fn rename_path(old_path: String, new_path: String) -> Result<(), String> {
+    let same_entry = match (fs::canonicalize(&old_path), fs::canonicalize(&new_path)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if !same_entry && Path::new(&new_path).exists() {
+        return Err(format!("Target already exists: {new_path}"));
+    }
     fs::rename(&old_path, &new_path).map_err(|e| format!("Failed to rename: {e}"))
 }
 
@@ -398,6 +446,11 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(PendingUpdate::default())
+        // `client.global` of this app session — shared by every request run
+        .manage(http_core::run::GlobalStore::new())
+        // One dispatcher for the whole app: requests share its cookie jar, so
+        // a login response's `Set-Cookie` reaches the requests that follow.
+        .manage(Dispatcher::new())
         .invoke_handler(tauri::generate_handler![
             ping,
             execute_http,
@@ -417,4 +470,118 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 本用例独占的临时目录（不为几个用例额外引入 tempfile 依赖）
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!(
+            "http-client-pro-rename-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    fn path_of(p: &Path) -> String {
+        p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn variables_build_the_substitution_environment() {
+        let vars = HashMap::from([
+            ("host".to_string(), "https://api.example.com".to_string()),
+            ("token".to_string(), "s3cret".to_string()),
+        ]);
+
+        let env = env_from_variables(Some(&vars));
+
+        assert_eq!(
+            http_core::env::substitute("{{host}}/x {{token}} {{missing}}", &env),
+            "https://api.example.com/x s3cret {{missing}}"
+        );
+    }
+
+    #[test]
+    fn without_variables_placeholders_stay_verbatim() {
+        let env = env_from_variables(None);
+        assert_eq!(http_core::env::substitute("{{host}}/x", &env), "{{host}}/x");
+    }
+
+    #[test]
+    fn rename_moves_file_to_new_name() {
+        let dir = scratch_dir("moves");
+        let (from, to) = (dir.join("a.http"), dir.join("b.http"));
+        fs::write(&from, "hello").unwrap();
+
+        rename_path(path_of(&from), path_of(&to)).unwrap();
+
+        assert!(!from.exists());
+        assert_eq!(fs::read_to_string(&to).unwrap(), "hello");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_refuses_to_replace_existing_file() {
+        let dir = scratch_dir("refuses");
+        let (from, to) = (dir.join("a.http"), dir.join("b.http"));
+        fs::write(&from, "new").unwrap();
+        fs::write(&to, "keep me").unwrap();
+
+        let err = rename_path(path_of(&from), path_of(&to)).expect_err("must refuse");
+
+        assert!(err.contains("already exists"), "unexpected error: {err}");
+        // 源文件原样保留，目标文件没有被覆盖
+        assert_eq!(fs::read_to_string(&from).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&to).unwrap(), "keep me");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_to_itself_is_a_noop() {
+        let dir = scratch_dir("noop");
+        let file = dir.join("a.http");
+        fs::write(&file, "same").unwrap();
+
+        rename_path(path_of(&file), path_of(&file)).unwrap();
+
+        assert_eq!(fs::read_to_string(&file).unwrap(), "same");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 只改大小写：在不区分大小写的文件系统上目标「已存在」但就是它自己，必须放行
+    #[test]
+    fn rename_changing_only_letter_case_is_allowed() {
+        let dir = scratch_dir("case");
+        let (from, to) = (dir.join("Untitled.http"), dir.join("untitled.http"));
+        fs::write(&from, "x").unwrap();
+
+        rename_path(path_of(&from), path_of(&to)).unwrap();
+
+        // 大小写不敏感的文件系统上 from 与 to 是同一个目录项，故只断言 to
+        assert_eq!(fs::read_to_string(&to).unwrap(), "x");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_refuses_to_replace_existing_directory() {
+        let dir = scratch_dir("refuses-dir");
+        let (from, to) = (dir.join("api"), dir.join("apis"));
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&to).unwrap();
+
+        let err = rename_path(path_of(&from), path_of(&to)).expect_err("must refuse");
+
+        assert!(err.contains("already exists"), "unexpected error: {err}");
+        assert!(from.is_dir() && to.is_dir());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

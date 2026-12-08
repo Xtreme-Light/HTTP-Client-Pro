@@ -192,6 +192,43 @@ fn prepare_asterisk_form_preserved() {
     assert_eq!(prep.url, "http://example.com*");
 }
 
+// --- Host header that carries a scheme ---
+
+fn header_of<'a>(prep: &'a http_core::execute::PreparedRequest, name: &str) -> Option<&'a str> {
+    prep.headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case(name))
+        .map(|h| h.value.as_str())
+}
+
+#[test]
+fn prepare_origin_form_host_with_scheme_uses_that_scheme() {
+    // 回归：JetBrains 惯例是 `{{host}}` 里带着 scheme；origin-form +
+    // `Host: {{host}}` 以前拼出 `http://https://example.com:8443/api/get`
+    let req = first_req("GET /api/get?q=1\nHost: {{host}}\n");
+    let env = env_of(&[("host", "https://example.com:8443")]);
+    let prep = prepare(&req, &env).unwrap();
+    assert_eq!(prep.url, "https://example.com:8443/api/get?q=1");
+    // 线上的 Host 头也只应是 authority
+    assert_eq!(header_of(&prep, "Host"), Some("example.com:8443"));
+}
+
+#[test]
+fn prepare_asterisk_form_host_with_scheme_uses_that_scheme() {
+    let req = first_req("OPTIONS * HTTP/1.1\nHost: https://example.com/\n");
+    let prep = prepare(&req, &Environment::new()).unwrap();
+    assert_eq!(prep.url, "https://example.com*");
+    assert_eq!(header_of(&prep, "Host"), Some("example.com"));
+}
+
+#[test]
+fn prepare_host_without_scheme_is_unchanged() {
+    let req = first_req("GET /api/get\nHost: example.com\n");
+    let prep = prepare(&req, &Environment::new()).unwrap();
+    assert_eq!(prep.url, "http://example.com/api/get");
+    assert_eq!(header_of(&prep, "Host"), Some("example.com"));
+}
+
 #[test]
 fn prepare_body_default_utf8() {
     // spec 4.1.3: body encoding defaults to UTF-8 when Content-Type is unset.
@@ -258,4 +295,42 @@ Content-Disposition: form-data; name=\"{{field}}\"
     let text = String::from_utf8_lossy(&body);
     assert!(text.contains("name=\"user\""));
     assert!(text.contains("\r\n\r\nhello\r\n"));
+}
+
+// --- spec 4.1.3: body encoding follows the Content-Type charset ---
+
+#[test]
+fn prepare_body_is_encoded_with_the_content_type_charset() {
+    // 回归：以前请求体一律按 UTF-8 编码，忽略 Content-Type 里的 charset
+    let req = first_req(
+        "POST http://example.com/add\nContent-Type: text/plain; charset=iso-8859-1\n\nhéllo\n",
+    );
+    let prep = prepare(&req, &Environment::new()).unwrap();
+    assert_eq!(prep.body.as_deref(), Some(b"h\xe9llo".as_slice()));
+
+    let req = first_req(
+        "POST http://example.com/add\nContent-Type: text/plain; charset=UTF-8\n\nhéllo\n",
+    );
+    let prep = prepare(&req, &Environment::new()).unwrap();
+    assert_eq!(prep.body.as_deref(), Some("héllo".as_bytes()));
+
+    // 未知 charset：回退 UTF-8，而不是让请求失败
+    let req = first_req(
+        "POST http://example.com/add\nContent-Type: text/plain; charset=no-such-charset\n\nhéllo\n",
+    );
+    let prep = prepare(&req, &Environment::new()).unwrap();
+    assert_eq!(prep.body.as_deref(), Some("héllo".as_bytes()));
+}
+
+// --- spec 3.2.1.2 / 4.1.1: unicode authority ---
+
+#[test]
+fn unicode_authority_is_kept_and_accepted_by_the_http_client() {
+    let req = first_req("GET http://例え.jp:8080/api/中文?q=你好\n");
+    let prep = prepare(&req, &Environment::new()).unwrap();
+    assert!(prep.url.starts_with("http://例え.jp:8080/"), "{}", prep.url);
+    // reqwest (via the `url` crate) applies IDNA / punycode itself
+    let built = reqwest::Client::new().get(&prep.url).build();
+    assert!(built.is_ok(), "{built:?}");
+    assert_eq!(built.unwrap().url().host_str(), Some("xn--r8jz45g.jp"));
 }

@@ -182,10 +182,11 @@ async function saveAs(sourcePath?: string | null) {
   const fs = getFs();
   if (!fs) return;
   const prevPath = sourcePath ?? workspaceStore.currentFilePath;
-  const canUsePrev = prevPath && workspaceStore.canSave && !isUntitledPath(prevPath);
   const prevTab = prevPath ? workspaceStore.getTab(prevPath) : null;
-  const defaultName = canUsePrev
-    ? prevPath!
+  // 来源可能是后台标签页，按它自身的类型判断，不看当前激活标签
+  const canUsePrev = !!prevPath && !!prevTab && prevTab.type === 'file' && !isUntitledPath(prevPath);
+  const defaultName = canUsePrev && prevPath
+    ? prevPath
     : `${workspaceStore.roots.length > 0 ? workspaceStore.roots[0].path : '~'}/Untitled.http`;
   let name: string | null;
   try {
@@ -196,13 +197,22 @@ async function saveAs(sourcePath?: string | null) {
   }
   if (!name) return;
   const content = prevPath ? contentToSave(prevPath) : requestStore.source;
+  // 来源为未命名标签页：它是被替换而不是新增，不占标签页容量（与 saveTab 的转正一致）
+  const untitledSource = prevPath && prevTab && isUntitledPath(prevPath) ? prevPath : null;
   try {
     await fs.writeFile(name, content);
     const parts = name.split('/');
-    await workspaceStore.openFile(name, parts[parts.length - 1] || name, content);
+    // 落盘前按临时路径登记的请求改挂到另存后的文件上
+    if (untitledSource) requestsStore.relocateFile(untitledSource, name);
+    await workspaceStore.openFile(
+      name,
+      parts[parts.length - 1] || name,
+      content,
+      untitledSource ? { skipCapacity: true } : undefined,
+    );
     // 「另存为」成功后关闭来源的未命名标签页
-    if (prevPath && prevTab && isUntitledPath(prevPath)) {
-      workspaceStore.closeTab(prevPath);
+    if (untitledSource) {
+      workspaceStore.closeTab(untitledSource);
     }
     // 目标标签页内容与已写入内容一致时才标记为已保存
     if (workspaceStore.getTab(name)?.content === content) {

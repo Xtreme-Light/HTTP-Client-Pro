@@ -187,3 +187,28 @@ describe('settings tab options', () => {
     expect(settings.maxTabs).toBe(DEFAULT_MAX_TABS);
   });
 });
+
+describe('settings keymapScheme', () => {
+  it('restores a known scheme', () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ keymapScheme: 'jetbrains' }));
+    const settings = useSettingsStore();
+    settings.load();
+    expect(settings.keymapScheme).toBe('jetbrains');
+  });
+
+  // 回归：`scheme in KEYMAPS` 对原型链上的名字（constructor / toString）也为 true，
+  // 存了这类值后 getKeymapScheme 取不到 bindings，编辑器初始化快捷键时抛错
+  it('ignores a stored scheme that is only a prototype property name', () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ keymapScheme: 'constructor' }));
+    const settings = useSettingsStore();
+    settings.load();
+    expect(settings.keymapScheme).toBe('windows');
+  });
+
+  it('ignores a stored scheme of the wrong type', () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ keymapScheme: ['vscode'] }));
+    const settings = useSettingsStore();
+    settings.load();
+    expect(settings.keymapScheme).toBe('windows');
+  });
+});

@@ -11,10 +11,12 @@
 
 import { useRequestStore } from '../stores/request';
 import { useRequestsStore, type RequestEntry } from '../stores/requests';
+import { useEnvironmentStore } from '../stores/environment';
 import { useWorkspaceStore } from '../stores/workspace';
 import { detectAdapter } from '../lib/backend';
 import { setRunStatus } from '../lib/codemirror/run-status';
 import { dirName } from '../lib/path';
+import { isUntitledPath } from '../stores/workspace';
 import type { Block } from '../lib/parse';
 import type { BackendAdapter } from '../types/http';
 
@@ -70,10 +72,22 @@ export function useRunCurrent() {
   const requestStore = useRequestStore();
   const requestsStore = useRequestsStore();
   const workspaceStore = useWorkspaceStore();
+  const envStore = useEnvironmentStore();
+
+  /** 当前环境的变量快照 — `{{var}}` 由后端替换，必须随请求一起发过去 */
+  function variables(): Record<string, string> {
+    return { ...envStore.vars };
+  }
+
+  /** 当前 `.http` 文件所在目录（未命名标签页没有目录）。 */
+  function currentDir(): string | undefined {
+    const path = workspaceStore.currentFilePath;
+    return path && !isUntitledPath(path) ? dirName(path) : undefined;
+  }
 
   /** 二进制响应落盘目录：当前 `.http` 文件同级的 `.http-history`。 */
   function saveDir(): string | undefined {
-    const dir = workspaceStore.currentFilePath ? dirName(workspaceStore.currentFilePath) : '';
+    const dir = currentDir();
     return dir ? `${dir}/.http-history` : undefined;
   }
 
@@ -106,26 +120,36 @@ export function useRunCurrent() {
     });
   }
 
-  /** 实际发起 HTTP 请求并回填结果 */
+  /**
+   * 实际发起 HTTP 请求并回填结果。
+   * `runDoc` 是发起时请求所在的标签页 — 徽标按「文档 + 行号」记录，
+   * 用户在请求返回前切到别的标签页时，状态不会画到那个标签页的同一行上。
+   */
   async function dispatch(
     adapter: BackendAdapter,
     source: string,
     requestId: string,
     runId: string,
+    runDoc: string | null,
     runLine: number | null,
   ) {
-    if (runLine != null) setRunStatus(runLine, 'running');
+    if (runLine != null && runDoc != null) setRunStatus(runDoc, runLine, 'running');
     try {
-      const res = await adapter.execute(source, { saveDir: saveDir() });
+      const res = await adapter.execute(source, {
+        saveDir: saveDir(),
+        variables: variables(),
+        // `< file` / `> file.js` / `>>` / `<>` 的相对路径相对当前文件解析
+        baseDir: currentDir(),
+      });
       requestsStore.finishOk(requestId, runId, res);
       // 并行执行时，仍有其它运行未结束则继续显示转圈
-      if (runLine != null) {
-        setRunStatus(runLine, requestsStore.isRunning(requestId) ? 'running' : 'done');
+      if (runLine != null && runDoc != null) {
+        setRunStatus(runDoc, runLine, requestsStore.isRunning(requestId) ? 'running' : 'done');
       }
     } catch (e) {
       requestsStore.finishError(requestId, runId, e instanceof Error ? e.message : String(e));
-      if (runLine != null) {
-        setRunStatus(runLine, requestsStore.isRunning(requestId) ? 'running' : 'error');
+      if (runLine != null && runDoc != null) {
+        setRunStatus(runDoc, runLine, requestsStore.isRunning(requestId) ? 'running' : 'error');
       }
     }
   }
@@ -161,6 +185,7 @@ export function useRunCurrent() {
     // 序列化当前 block 的源码
     const slice = requestStore.getBlockSource(idx) ?? '';
     const runLine = requestLineOf(requestStore.source, block);
+    const runDoc = workspaceStore.activeTabPath;
 
     // 发起即登记 — 面板立刻显示「执行中」
     const { requestId, runId } = requestsStore.startRun({
@@ -172,7 +197,7 @@ export function useRunCurrent() {
       source: slice,
     });
 
-    await dispatch(adapter, slice, requestId, runId, runLine);
+    await dispatch(adapter, slice, requestId, runId, runDoc, runLine);
   }
 
   /**
@@ -217,7 +242,7 @@ export function useRunCurrent() {
       source: last.source,
     });
 
-    await dispatch(adapter, last.source, rid, runId, null);
+    await dispatch(adapter, last.source, rid, runId, null, null);
   }
 
   return { run, rerun };

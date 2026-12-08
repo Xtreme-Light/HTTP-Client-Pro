@@ -5,14 +5,24 @@ FROM rust:1-bookworm AS builder
 
 WORKDIR /app
 
-# Copy the entire workspace (Cargo.toml, Cargo.lock, crates/, spec.md).
+# rquickjs-sys 生成 QuickJS 的 C 绑定用的是 bindgen，构建期需要 libclang。
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends clang libclang-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+# Copy the Cargo workspace: root manifest + lock, every crate, spec.md, and
+# the Tauri shell. apps/desktop/src-tauri is a workspace member, so cargo has
+# to load its manifest even when only the web binary is built — leaving it out
+# fails the build with "failed to load manifest for workspace member".
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
+COPY apps/desktop/src-tauri/ apps/desktop/src-tauri/
 COPY spec.md ./
 
 # Build the web binary in release mode. The release profile in the
 # workspace Cargo.toml enables LTO, single codegen unit, and stripping.
-RUN cargo build --release --bin http-client-pro-web
+# --locked keeps the build on Cargo.lock instead of silently re-resolving.
+RUN cargo build --release --locked --bin http-client-pro-web
 
 # ---- runtime ----
 FROM debian:bookworm-slim

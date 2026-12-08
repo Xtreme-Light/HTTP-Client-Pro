@@ -125,17 +125,22 @@ async fn chunked_response_captured() {
 
 #[tokio::test]
 async fn connect_error_returns_diagnostic() {
-    // Use a port that's almost certainly not listening (ephemeral reserved
-    // range). 1 is reserved and will not bind.
-    let req = first_req("GET http://127.0.0.1:1/api\n");
+    // Port 1 is reserved and will not bind. Most systems refuse the connect
+    // at once; hosts that black-hole loopback SYNs to closed ports (e.g. WSL2
+    // mirrored networking with the firewall on) only end in a timeout, so keep
+    // the request's own timeout short to stay fast on both.
+    let req = first_req("# @timeout 1500\nGET http://127.0.0.1:1/api\n");
     let disp = Dispatcher::new();
     let res = disp.send(&req, &Environment::new(), None).await;
     assert!(res.is_err(), "expected an error for unreachable host");
     let err = res.unwrap_err();
     assert_eq!(err.kind, http_core::error::ErrorKind::Execute);
+    // Unreachable surfaces as a connect error, or as a timeout where the
+    // refusal never comes back — both are transport-level diagnostics.
+    let msg = err.message.to_lowercase();
     assert!(
-        err.message.to_lowercase().contains("connection")
-            || err.message.to_lowercase().contains("connect")
+        msg.contains("connection") || msg.contains("connect") || msg.contains("timed out"),
+        "unexpected diagnostic: {msg}"
     );
 }
 
@@ -403,7 +408,7 @@ fn send_options_defaults_follow_redirects_and_cookie_jar() {
     assert!(opts.cookie_jar);
     assert_eq!(opts.timeout, None);
     assert_eq!(opts.connect_timeout, None);
-    assert!(!opts.http2);
+    assert_eq!(opts.version, None);
 }
 
 #[test]
@@ -420,7 +425,24 @@ fn send_options_from_tags_and_http2_version() {
     assert!(!opts.cookie_jar);
     assert_eq!(opts.timeout, Some(Duration::from_millis(1500)));
     assert_eq!(opts.connect_timeout, Some(Duration::from_millis(400)));
-    assert!(opts.http2);
+    assert_eq!(opts.version, Some(reqwest::Version::HTTP_2));
+}
+
+#[test]
+fn send_options_map_the_http_version_of_the_request_line() {
+    let version_of = |line: &str| SendOptions::from_request(&first_req(line)).version;
+    // 回归：以前 `HTTP/1.0` 被静默当成 HTTP/1.1
+    assert_eq!(
+        version_of("GET https://x.test/api HTTP/1.0\n"),
+        Some(reqwest::Version::HTTP_10)
+    );
+    assert_eq!(
+        version_of("GET https://x.test/api HTTP/1.1\n"),
+        Some(reqwest::Version::HTTP_11)
+    );
+    assert_eq!(version_of("GET https://x.test/api\n"), None);
+    // 稳定版 reqwest 不支持 HTTP/3：退回协商结果，而不是报错
+    assert_eq!(version_of("GET https://x.test/api HTTP/3\n"), None);
 }
 
 #[tokio::test]
@@ -694,10 +716,7 @@ async fn dispatched_binary_response_is_detected_end_to_end() {
 
 #[test]
 fn response_to_wire_inlines_text_bodies() {
-    let res = resp_with(
-        &[("Content-Type", "application/json")],
-        b"{\"ok\":true}",
-    );
+    let res = resp_with(&[("Content-Type", "application/json")], b"{\"ok\":true}");
     let wire = response_to_wire(&res, None);
     assert_eq!(wire["binary"], serde_json::json!(false));
     assert_eq!(wire["body"], serde_json::json!("{\"ok\":true}"));
@@ -731,4 +750,64 @@ fn response_to_wire_saves_binary_and_reports_the_deduped_name() {
         serde_json::json!(dir.join("错误信息-1.xlsx").to_string_lossy())
     );
     assert!(dir.join("错误信息-1.xlsx").exists());
+}
+
+// --- Response header values that are not visible ASCII ---
+
+/// Serve one raw HTTP/1.1 response on a loopback port (httpmock rejects
+/// header values outside visible ASCII) and return the base URL.
+fn serve_raw_once(response: &'static [u8]) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 8192];
+        let _ = stream.read(&mut buf);
+        stream.write_all(response).unwrap();
+        let _ = stream.flush();
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn non_ascii_header_value_is_kept_not_blanked() {
+    // 回归：`HeaderValue::to_str()` 对含非 ASCII 字节的值返回 Err，
+    // 以前整个值被悄悄替换成空串（如未经编码的 Content-Disposition 文件名）
+    let base = serve_raw_once(
+        "HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=\"报告.pdf\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            .as_bytes(),
+    );
+    let req = first_req(&format!("GET {base}/\n"));
+    let res = Dispatcher::new()
+        .send(&req, &Environment::new(), None)
+        .await
+        .expect("dispatch ok");
+
+    assert_eq!(res.status, 200);
+    assert_eq!(
+        res.header("Content-Disposition"),
+        Some("attachment; filename=\"报告.pdf\"")
+    );
+}
+
+#[tokio::test]
+async fn origin_form_with_scheme_in_host_is_dispatched_end_to_end() {
+    // `{{host}}` 带 scheme 是 JetBrains 惯例：URL 与线上 Host 头都应是正确的
+    let server = MockServer::start();
+    let authority = server.base_url().trim_start_matches("http://").to_string();
+    let mock = server.mock(|when, then| {
+        when.method(Method::GET)
+            .path("/api/get")
+            .header("Host", authority.clone());
+        then.status(200).body("ok");
+    });
+    let req = first_req("GET /api/get\nHost: {{host}}\n");
+    let env = env_of(&[("host", &format!("http://{authority}"))]);
+    let res = Dispatcher::new()
+        .send(&req, &env, None)
+        .await
+        .expect("dispatch ok");
+    assert_eq!(res.status, 200);
+    mock.assert_hits(1);
 }

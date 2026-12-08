@@ -148,8 +148,13 @@ export const useSettingsStore = defineStore('settings', () => {
       ) {
         maxTabs.value = parsed.maxTabs;
       }
-      if (parsed.keymapScheme && parsed.keymapScheme in KEYMAPS) {
-        keymapScheme.value = parsed.keymapScheme;
+      // Object.keys 只列自有键 — `in KEYMAPS` 对 constructor / toString 这类
+      // 原型链上的名字也为 true，存了这种值后编辑器初始化快捷键会抛错
+      if (
+        typeof parsed.keymapScheme === 'string' &&
+        (Object.keys(KEYMAPS) as KeymapSchemeId[]).includes(parsed.keymapScheme as KeymapSchemeId)
+      ) {
+        keymapScheme.value = parsed.keymapScheme as KeymapSchemeId;
       }
       if (parsed.updateSource === 'github' || parsed.updateSource === 'cnb') {
         updateSource.value = parsed.updateSource;

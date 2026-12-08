@@ -2,7 +2,9 @@
 
 use crate::router;
 use http_core::dispatch::Dispatcher;
+use http_core::run::GlobalStore;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Shared application state available to every axum handler via
@@ -18,6 +20,14 @@ pub struct AppState {
     /// `Authorization: Bearer <token>` (case-sensitive). When `None`,
     /// no auth is enforced.
     pub auth_token: Option<String>,
+    /// Directory that `< file` bodies, `> file.js` handlers and the `>>` /
+    /// `<>` output paths are relative to. `None` = the server's working
+    /// directory.
+    pub base_dir: Option<PathBuf>,
+    /// This server's `client.global` store. It is shared by every
+    /// `/execute` and `/sse/execute` call, so a login handler's
+    /// `client.global.set` feeds the requests that follow it.
+    pub globals: GlobalStore,
 }
 
 impl AppState {
@@ -25,6 +35,8 @@ impl AppState {
         Self {
             dispatcher: Arc::new(dispatcher),
             auth_token,
+            base_dir: None,
+            globals: GlobalStore::new(),
         }
     }
 }
@@ -42,6 +54,7 @@ impl AppState {
 pub struct ServerBuilder {
     dispatcher: Dispatcher,
     auth_token: Option<String>,
+    base_dir: Option<PathBuf>,
 }
 
 impl Default for ServerBuilder {
@@ -55,7 +68,15 @@ impl ServerBuilder {
         Self {
             dispatcher: Dispatcher::new(),
             auth_token: None,
+            base_dir: None,
         }
+    }
+
+    /// Resolve `< file`, `> file.js`, `>>` and `<>` paths against `dir`
+    /// instead of the server's working directory.
+    pub fn with_base_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.base_dir = Some(dir.into());
+        self
     }
 
     /// Use a pre-configured dispatcher (custom TLS / timeout / proxy).
@@ -71,7 +92,12 @@ impl ServerBuilder {
     }
 
     pub fn build(self) -> Server {
-        let state = AppState::new(self.dispatcher, self.auth_token);
+        let state = AppState {
+            dispatcher: Arc::new(self.dispatcher),
+            auth_token: self.auth_token,
+            base_dir: self.base_dir,
+            globals: GlobalStore::new(),
+        };
         let app = router(state);
         Server { app }
     }

@@ -14,6 +14,13 @@ pub struct RequestsFile {
     pub requests: Vec<Request>,
     #[serde(default)]
     pub diagnostics: Vec<Diagnostic>,
+    /// `@name = value` declarations written in the file itself (plain or inside
+    /// a `#` / `//` comment), in order of appearance — a later declaration of
+    /// the same name replaces the earlier one. They fill the `file` variable
+    /// layer: below environment values and `client.global`, above
+    /// `request.variables.set`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variables: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

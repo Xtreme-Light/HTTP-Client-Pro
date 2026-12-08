@@ -66,8 +66,10 @@ pub struct SendOptions {
     pub timeout: Option<Duration>,
     /// Connect-phase timeout (`@connection-timeout <millis>`).
     pub connect_timeout: Option<Duration>,
-    /// Force HTTP/2 (`GET … HTTP/2`).
-    pub http2: bool,
+    /// Wire version requested on the request line (`HTTP/1.0`, `HTTP/2`).
+    /// `None` lets reqwest negotiate (HTTP/1.1, or HTTP/2 over TLS). `HTTP/3`
+    /// cannot be spoken by the stable reqwest and also yields `None`.
+    pub version: Option<reqwest::Version>,
 }
 
 impl Default for SendOptions {
@@ -77,7 +79,7 @@ impl Default for SendOptions {
             cookie_jar: true,
             timeout: None,
             connect_timeout: None,
-            http2: false,
+            version: None,
         }
     }
 }
@@ -99,10 +101,20 @@ impl SendOptions {
             opts.connect_timeout = Some(Duration::from_millis(ms));
         }
         if let Some(v) = &req.line.http_version {
-            let v = v.to_ascii_uppercase();
-            opts.http2 = v == "HTTP/2" || v == "HTTP/2.0";
+            opts.version = version_for(v);
         }
         opts
+    }
+}
+
+/// Map the request line's HTTP version to what reqwest can put on the wire.
+fn version_for(http_version: &str) -> Option<reqwest::Version> {
+    match http_version.trim().to_ascii_uppercase().as_str() {
+        "HTTP/1.0" => Some(reqwest::Version::HTTP_10),
+        "HTTP/1.1" | "HTTP/1" => Some(reqwest::Version::HTTP_11),
+        "HTTP/2.0" | "HTTP/2" => Some(reqwest::Version::HTTP_2),
+        // Not available on stable reqwest; the negotiated protocol is used.
+        _ => None,
     }
 }
 
@@ -261,8 +273,8 @@ impl Dispatcher {
             .request(method, &prep.url)
             .header(reqwest::header::USER_AGENT, "http-client-pro/0.1")
             .timeout(opts.timeout.unwrap_or(self.base_timeout));
-        if opts.http2 {
-            builder = builder.version(reqwest::Version::HTTP_2);
+        if let Some(version) = opts.version {
+            builder = builder.version(version);
         }
 
         // Headers — skip the ones reqwest owns (Host is derived from URL).
@@ -309,10 +321,18 @@ impl Dispatcher {
 
         let status = response.status().as_u16();
         let http_version = version_label(response.version());
+        // `to_str()` rejects any byte outside visible ASCII (an unencoded
+        // `filename="报告.pdf"` is common in the wild) — decode lossily
+        // instead of blanking the value.
         let headers = response
             .headers()
             .iter()
-            .map(|(n, v)| (n.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+            .map(|(n, v)| {
+                (
+                    n.as_str().to_string(),
+                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                )
+            })
             .collect();
         let url = response.url().to_string();
         let body = response.bytes().await.map_err(map_reqwest_err)?.to_vec();
@@ -377,11 +397,12 @@ fn map_reqwest_err(e: reqwest::Error) -> CoreError {
 /// (spec 3.2.5). Relative paths resolve against `base_dir` if provided,
 /// otherwise against the current working directory. Overwrites an existing
 /// file (per plan §5.3 step 7 "便于历史对比" — the ref is the latest snapshot).
+/// Returns the path written.
 pub fn write_response_ref(
     resp: &DispatchResponse,
     ref_path: &str,
     base_dir: Option<&Path>,
-) -> Result<()> {
+) -> Result<PathBuf> {
     let p = PathBuf::from(ref_path);
     let resolved = if p.is_absolute() {
         p
@@ -410,7 +431,8 @@ pub fn write_response_ref(
             Span::new(0, 0),
             format!("failed to write response ref `{}`: {e}", resolved.display()),
         )
-    })
+    })?;
+    Ok(resolved)
 }
 
 /// Write the response body to the file named by a `>> path` / `>>! path`

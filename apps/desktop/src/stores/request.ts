@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
-import { splitRequests, applyBlockEdit, serializeBlock, type Block, type HeaderLine } from '../lib/parse';
+import { splitRequests, applyBlockEdit, isFileVariableLine, type Block, type HeaderLine } from '../lib/parse';
 
 const DEFAULT_SOURCE = `### 登录
 POST http://httpbin.org/post
@@ -79,14 +79,24 @@ export const useRequestStore = defineStore('request', () => {
     setSource(newSource);
   }
 
-  /** 获取当前 block 序列化后的源码（用于执行） */
+  /**
+   * 获取 block 在文档里的原始源码切片（用于执行）。
+   * 直接切原文而不是重新序列化：`# @no-redirect` / `@timeout` 这类指令、前置脚本
+   * `< {% ... %}`、`>> file` 只存在于原文里，重新序列化会把它们全部丢掉，
+   * 后端拿到的就是一个行为不同的请求。
+   */
   function getBlockSource(index?: number): string | null {
     const block = index != null
       ? blocks.value[index]
       : currentBlock.value;
     if (!block) return null;
-    // 重新序列化确保格式一致
-    return serializeBlock(block);
+    const lines = source.value.split('\n');
+    const blockLines = lines.slice(block.sourceStartLine, block.endLine);
+    // 文件内变量 `@name = value` 对整个文件生效：写在这个块之外的声明
+    // 也要一起发过去，否则后端替换不了 `{{name}}`
+    const included = new Set(blockLines);
+    const declarations = lines.filter((line) => isFileVariableLine(line) && !included.has(line));
+    return [...declarations, ...blockLines].join('\n');
   }
 
   // 初始解析

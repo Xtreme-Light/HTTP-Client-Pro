@@ -543,3 +543,22 @@ fn handler_file_ref_regression() {
     );
 }
 
+// --- spec 2.4 + 3.2.1.3 / 3.2.2: comments between continuation lines ---
+
+#[test]
+fn request_line_continuation_skips_comment_lines() {
+    // 续行里的注释不是路径的一部分
+    let src = "http://example.com/\n    # the api root\n    api\n    /get\n";
+    let f = parse_file(src).unwrap();
+    assert_eq!(
+        f.requests[0].line.target,
+        absolute(Some("http"), "example.com", Some("/api/get"))
+    );
+}
+
+#[test]
+fn header_value_continuation_skips_comment_lines() {
+    let src = "GET http://example.com\nX-Long: first part\n    # a note between the folds\n    second part\n";
+    let f = parse_file(src).unwrap();
+    assert_eq!(f.requests[0].headers[0].value, "first part second part");
+}

@@ -198,3 +198,67 @@ describe('request store – getBlockSource', () => {
     expect(src).toContain('<> resp.json');
   });
 });
+
+describe('request store – getBlockSource sends the block as written', () => {
+  // 回归：以前发给后端的是重新序列化的文本，请求上方的指令全部丢失
+  it('keeps the directives above the request line', () => {
+    const s = useRequestStore();
+    s.setSource('### raw\n# @no-redirect\n# @timeout 1500\nGET http://x/1\n');
+
+    // 原样切片：指令行保留，块延伸到文件末尾时结尾换行也保留
+    expect(s.getBlockSource(0)).toBe('### raw\n# @no-redirect\n# @timeout 1500\nGET http://x/1\n');
+  });
+
+  it('keeps a pre-request script, output redirect and comments between headers', () => {
+    const s = useRequestStore();
+    s.setSource([
+      '### scripted',
+      '< {% client.global.set("token", "abc"); %}',
+      'GET http://x/1',
+      '# explanatory comment',
+      'Authorization: Bearer {{token}}',
+      '>>! ./out.json',
+    ].join('\n'));
+
+    expect(s.getBlockSource(0)).toBe(s.source);
+  });
+
+  it('keeps directives of an unnamed request', () => {
+    const s = useRequestStore();
+    s.setSource('# @no-redirect\nGET http://x/1\n');
+
+    expect(s.getBlockSource(0)).toBe('# @no-redirect\nGET http://x/1\n');
+  });
+
+  it('cuts the slice at the next separator', () => {
+    const s = useRequestStore();
+    s.setSource('### a\nGET http://x/1\n\n### b\n# @no-cookie-jar\nGET http://x/2\n');
+
+    expect(s.getBlockSource(0)).toBe('### a\nGET http://x/1\n');
+    expect(s.getBlockSource(1)).toBe('### b\n# @no-cookie-jar\nGET http://x/2\n');
+  });
+});
+
+describe('request store – 文件内变量随请求块一起发送', () => {
+  // 回归：执行时只发当前块的原文，写在文件别处的 `@name = value` 以前不会发给后端
+  it('prepends the declarations that live outside the block', () => {
+    const s = useRequestStore();
+    s.setSource('@host = example.com\n# @token = abc\n\n### login\nPOST http://{{host}}/auth\n\n### me\nGET http://{{host}}/me\nX-Token: {{token}}\n');
+
+    expect(s.getBlockSource(1)).toBe(
+      '@host = example.com\n# @token = abc\n### me\nGET http://{{host}}/me\nX-Token: {{token}}\n',
+    );
+    // 块里已经包含的声明不重复
+    expect(s.getBlockSource(0)).toBe(
+      '@host = example.com\n# @token = abc\n### login\nPOST http://{{host}}/auth\n',
+    );
+  });
+
+  it('does not duplicate declarations that sit in an unnamed request\'s preamble', () => {
+    const s = useRequestStore();
+    s.setSource('@host = example.com\nGET http://{{host}}/api\n');
+
+    expect(s.getBlockSource(0)).toBe('@host = example.com\nGET http://{{host}}/api\n');
+  });
+});
+

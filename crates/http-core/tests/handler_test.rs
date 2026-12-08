@@ -10,7 +10,7 @@
 #![cfg(feature = "js-handler")]
 
 use http_core::dispatch::DispatchResponse;
-use http_core::env::{Environment, Layer};
+use http_core::env::{Environment, Layer, VarValue};
 use http_core::handler::{HandlerInput, HandlerRuntime, RequestInfo};
 use std::io::Write;
 use std::path::PathBuf;
@@ -597,4 +597,230 @@ fn glue_esm_import_resolves_and_calls_module_function() {
         rt.diagnostics()
     );
     assert_eq!(rt.logs(), &["sig:payload".to_string()]);
+}
+
+// ---------------------------------------------------------------------------
+// JetBrains script API alignment: console.*, client.global.isEmpty /
+// client.global.headers.set, client.variables.*, and the dynamic variables
+// ($uuid, $random.*, $env.*) as plain JS values inside scripts.
+// ---------------------------------------------------------------------------
+
+// --- console.* feeds the same sink as client.log ---
+
+#[test]
+fn glue_console_log_family_feeds_the_same_sink_as_client_log() {
+    let mut rt = HandlerRuntime::new();
+    let resp = json_response(b"{}");
+    rt.run(
+        r#"
+        console.log("a", 1);
+        console.info("i");
+        console.debug("d");
+        console.warn("w");
+        console.error("e");
+        "#,
+        &resp,
+    )
+    .unwrap();
+    assert!(rt.diagnostics().is_empty(), "{:?}", rt.diagnostics());
+    assert_eq!(
+        rt.logs(),
+        &[
+            "a 1".to_string(),
+            "i".to_string(),
+            "d".to_string(),
+            "w".to_string(),
+            "e".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn glue_console_log_works_in_pre_request_scripts_too() {
+    let mut rt = HandlerRuntime::new();
+    let env = Environment::new();
+    rt.run_pre_request(
+        r#"console.log("pre", 1 + 1);"#,
+        &RequestInfo::default(),
+        &env,
+        None,
+    )
+    .unwrap();
+    assert!(rt.diagnostics().is_empty(), "{:?}", rt.diagnostics());
+    assert_eq!(rt.logs(), &["pre 2".to_string()]);
+}
+
+#[test]
+fn glue_es6_syntax_runs_in_the_sandbox() {
+    // JetBrains documents its handler scripts as JavaScript ES6. QuickJS
+    // accepts them, so `const` / arrows / template literals must work.
+    let mut rt = HandlerRuntime::new();
+    let resp = json_response(br#"{"n":2}"#);
+    rt.run(
+        r#"
+        const double = (n) => n * 2;
+        let msg = `n is ${double(response.body.n)}`;
+        client.log(msg);
+        "#,
+        &resp,
+    )
+    .unwrap();
+    assert!(rt.diagnostics().is_empty(), "{:?}", rt.diagnostics());
+    assert_eq!(rt.logs(), &["n is 4".to_string()]);
+}
+
+// --- client.global.isEmpty ---
+
+#[test]
+fn glue_client_global_is_empty_reflects_the_store() {
+    let mut rt = HandlerRuntime::new();
+    let resp = json_response(b"{}");
+    rt.run(
+        r#"
+        client.log(client.global.isEmpty);
+        client.global.set("a", "1");
+        client.log(client.global.isEmpty);
+        client.global.clearAll();
+        client.log(client.global.isEmpty);
+        "#,
+        &resp,
+    )
+    .unwrap();
+    assert_eq!(
+        rt.logs(),
+        &["true".to_string(), "false".to_string(), "true".to_string()]
+    );
+}
+
+// --- client.global.headers.set ---
+
+#[test]
+fn glue_global_headers_set_overrides_and_null_removes() {
+    let mut rt = HandlerRuntime::new();
+    let resp = json_response(b"{}");
+    rt.run(
+        r#"
+        client.global.headers.set("X-Trace", "on");
+        client.global.headers.set("x-trace", "on2");
+        client.global.headers.set("X-Drop", "1");
+        client.global.headers.set("X-Drop", null);
+        "#,
+        &resp,
+    )
+    .unwrap();
+    assert!(rt.diagnostics().is_empty(), "{:?}", rt.diagnostics());
+    assert_eq!(
+        rt.global_headers(),
+        &[("x-trace".to_string(), "on2".to_string())]
+    );
+}
+
+// --- dynamic variables as plain values inside scripts ---
+
+#[test]
+fn glue_dynamic_variables_are_plain_values_inside_scripts() {
+    let mut rt = HandlerRuntime::new();
+    let resp = json_response(b"{}");
+    rt.run(
+        r#"
+        var uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+        client.log(uuidRe.test($uuid));
+        client.log(uuidRe.test($random.uuid));
+        client.log($uuid !== $random.uuid);
+        client.log(typeof $timestamp === "number");
+        client.log($isoTimestamp.indexOf("T") > 0);
+        client.log($randomInt >= 0 && $randomInt <= 999);
+        client.log($random.integer(5, 5) === 5);
+        client.log($random.integer(1, 3) >= 1 && $random.integer(1, 3) <= 3);
+        var f = $random.float(1, 2);
+        client.log(f >= 1 && f < 2);
+        var alpha = $random.alphabetic(8);
+        client.log(alpha.length === 8 && /^[A-Za-z]+$/.test(alpha));
+        var alnum = $random.alphanumeric(12);
+        client.log(alnum.length === 12 && /^[A-Za-z0-9_]+$/.test(alnum));
+        client.log(/^[0-9a-f]{12}$/.test($random.hexadecimal(12)));
+        client.log(/^[^@\s]+@[^@\s]+\.[a-z]+$/.test($random.email));
+        "#,
+        &resp,
+    )
+    .unwrap();
+    assert!(rt.diagnostics().is_empty(), "{:?}", rt.diagnostics());
+    let logs = rt.logs();
+    assert_eq!(logs.len(), 13, "{logs:?}");
+    assert!(logs.iter().all(|l| l == "true"), "{logs:?}");
+}
+
+#[test]
+fn glue_env_object_exposes_the_process_environment() {
+    let name = "HTTP_CLIENT_PRO_HANDLER_TEST_VAR";
+    std::env::set_var(name, "from-process-env");
+    let mut rt = HandlerRuntime::new();
+    let resp = json_response(b"{}");
+    let outcome = rt.run(
+        r#"
+        client.log($env.HTTP_CLIENT_PRO_HANDLER_TEST_VAR);
+        client.log(String($env.HTTP_CLIENT_PRO_HANDLER_TEST_VAR + "!"));
+        client.log(typeof $env.HTTP_CLIENT_PRO_HANDLER_TEST_VAR_MISSING);
+        "#,
+        &resp,
+    );
+    std::env::remove_var(name);
+    outcome.unwrap();
+    assert!(rt.diagnostics().is_empty(), "{:?}", rt.diagnostics());
+    assert_eq!(
+        rt.logs(),
+        &[
+            "from-process-env".to_string(),
+            "from-process-env!".to_string(),
+            "undefined".to_string(),
+        ]
+    );
+}
+
+// --- client.variables.*: one access point for every scope ---
+
+#[test]
+fn glue_client_variables_reads_every_scope() {
+    let mut env = Environment::new();
+    env.set_value(
+        Layer::Environment,
+        "host",
+        VarValue::Str("api.example.com".into()),
+    );
+    env.set_value(Layer::File, "base", VarValue::Str("v1".into()));
+    let mut rt = HandlerRuntime::new();
+    rt.set_globals([("token".to_string(), "abc".to_string())]);
+    let req = RequestInfo::default();
+    rt.run_pre_request(
+        r#"
+        client.log(client.variables.environment.get("host"));
+        client.log(client.variables.file.get("base"));
+        client.log(client.variables.global.get("token"));
+        request.variables.set("nonce", 42);
+        client.log(client.variables.request.get("nonce"));
+        client.variables.global.set("g2", "v2");
+        client.log(client.global.get("g2"));
+        "#,
+        &req,
+        &env,
+        None,
+    )
+    .unwrap();
+    assert!(rt.diagnostics().is_empty(), "{:?}", rt.diagnostics());
+    assert_eq!(
+        rt.logs(),
+        &[
+            "api.example.com".to_string(),
+            "v1".to_string(),
+            "abc".to_string(),
+            "42".to_string(),
+            "v2".to_string(),
+        ]
+    );
+    // the access point shares the stores, it does not copy them
+    assert_eq!(rt.globals().get("token").map(String::as_str), Some("abc"));
+    assert_eq!(rt.globals().get("g2").map(String::as_str), Some("v2"));
+    let writes = rt.take_var_writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].key, "nonce");
 }

@@ -12,6 +12,11 @@ export interface Block {
   name: string | null;
   /** 0-based 起始行号（含 `###` 行本身） */
   startLine: number;
+  /**
+   * 0-based 源码切片起点 — 执行 / 复制整个块时从这里截到 endLine。
+   * 与 startLine 的区别：未命名请求上方紧邻的注释（`# @no-redirect` 等）也属于它。
+   */
+  sourceStartLine: number;
   /** 0-based 结束行号（含，exclusive） */
   endLine: number;
   method: string;
@@ -19,8 +24,10 @@ export interface Block {
   target: string;
   /** 解析出的 header 列表 */
   headers: HeaderLine[];
-  /** 请求体文本（不含前后空行） */
+  /** 请求体文本（不含前后空行，不含注释行）；请求体来自文件时为空串 */
   body: string;
+  /** `< ./file` — 请求体来自该文件（规范 3.2.3 的单行 input-file-ref） */
+  bodyFileRef: string | null;
   /** response handler 脚本（> {% ... %} 或 > file） */
   handler: string | null;
   /** response ref（<> file） */
@@ -45,63 +52,102 @@ const METHOD_RE = new RegExp(
   'i',
 );
 
+/** 行注释（规范 2.4）：`#` 或 `//` 开头，可带缩进。`###` 分隔符由调用方先行判断。 */
+function isComment(text: string): boolean {
+  return text.startsWith('#') || text.startsWith('//');
+}
+
+/** 这一行是否是文件内变量声明（对整个文件生效，由后端在执行时替换） */
+export function isFileVariableLine(line: string): boolean {
+  return /^(?:(?:#|\/\/)\s*)?@[A-Za-z0-9_-]+\s*=/.test(line.trim());
+}
+
+const HANDLER_SCRIPT_RE = /^>\s*\{%/;
+const HANDLER_FILE_RE = /^>\s*\S/;
+const RESPONSE_REF_RE = /^<>\s*\S/;
+const PRE_REQUEST_SCRIPT_RE = /^<\s*\{%/;
+const BODY_FILE_REF_RE = /^<\s+(\S.*?)$/;
+
 /**
  * 解析单个 block 内的 headers / body / handler / responseRef。
+ *
+ * 只认后端文法里属于这些字段的内容；前置脚本、`>>` 输出重定向、文件变量
+ * 声明与注释都没有对应的表单字段，留在原文里（执行 / 复制时发原始切片）。
  */
-function parseBlockBody(lines: string[], startIndex: number, endIndex: number): Pick<Block, 'headers' | 'body' | 'handler' | 'responseRef'> {
+function parseBlockBody(
+  lines: string[],
+  startIndex: number,
+  endIndex: number,
+): Pick<Block, 'headers' | 'body' | 'bodyFileRef' | 'handler' | 'responseRef'> {
   const headers: HeaderLine[] = [];
-  let bodyLines: string[] = [];
+  const bodyLines: string[] = [];
   let handler: string | null = null;
   let responseRef: string | null = null;
   let inBody = false;
-  let relLine = 0;
 
-  for (let i = startIndex; i < endIndex; i++, relLine++) {
+  for (let i = startIndex; i < endIndex; i++) {
     const line = lines[i];
+    const text = line.trim();
 
-    // handler 行: > {% ... %} 或 > file
-    if (line.match(/^\s*>\s*\{%/)) {
-      // 收集多行 handler 直到 %}
-      let h = line;
+    // 前置脚本 `< {% … %}`：到含 `%}` 的那一行为止都不属于 header / body
+    if (PRE_REQUEST_SCRIPT_RE.test(text)) {
+      if (!text.includes('%}')) {
+        for (let j = i + 1; j < endIndex && !lines[j].includes('%}'); j++) {
+          i++;
+        }
+      }
+      continue;
+    }
+    // 响应脚本 `> {% … %}`，可跨行
+    if (HANDLER_SCRIPT_RE.test(text)) {
+      let h = text;
       if (!h.includes('%}')) {
         for (let j = i + 1; j < endIndex && !h.includes('%}'); j++) {
           h += '\n' + lines[j];
           i++;
-          relLine++;
         }
       }
-      handler = h.replace(/^\s*>\s*/, '').trim();
+      handler = h.replace(/^>\s*/, '').trim();
       inBody = false;
       continue;
     }
-    if (line.match(/^\s*>\s*\S+/)) {
-      handler = line.replace(/^\s*>\s*/, '').trim();
+    // 输出重定向 `>> file` / `>>! file`
+    if (text.startsWith('>>')) {
       inBody = false;
       continue;
     }
-    // response ref 行: <> file
-    if (line.match(/^\s*<>\s*\S+/)) {
-      responseRef = line.replace(/^\s*<>\s*/, '').trim();
+    // 响应引用 `<> file`（`>` + 任意空白 + 路径是脚本文件）
+    if (RESPONSE_REF_RE.test(text)) {
+      responseRef = text.replace(/^<>\s*/, '').trim();
+      inBody = false;
+      continue;
+    }
+    if (HANDLER_FILE_RE.test(text)) {
+      handler = text.replace(/^>\s*/, '').trim();
       inBody = false;
       continue;
     }
 
-    // 空行 — headers 到 body 的分隔
-    if (line.trim() === '' && headers.length > 0 && !inBody) {
+    // 空行：header 与 body 的分隔 — 没有任何 header 时同样算（规范 3.2：
+    // body 必须用空行与请求行 / header 隔开）
+    if (text === '' && !inBody) {
       inBody = true;
       continue;
     }
+
+    // 注释（规范 2.4）与文件变量声明既不是 header 也不是正文
+    if (isComment(text) || isFileVariableLine(text)) continue;
 
     if (inBody) {
       bodyLines.push(line);
     } else {
       // header 行: name: value
       const hMatch = line.match(/^([^:]+):\s*(.*)$/);
-      if (hMatch && !line.match(/^\s*(#{2,}|\/\/)/)) {
+      if (hMatch) {
         headers.push({
           name: hMatch[1].trim(),
           value: hMatch[2].trim(),
-          lineIndex: relLine,
+          lineIndex: headers.length,
         });
       }
     }
@@ -109,21 +155,74 @@ function parseBlockBody(lines: string[], startIndex: number, endIndex: number): 
 
   // 去除 body 前后空行
   const body = bodyLines.join('\n').trim();
+  // 整个 body 只有一行 `< file`：请求体来自文件
+  const fileRef = body.includes('\n') ? null : BODY_FILE_REF_RE.exec(body);
+  const isFileRef = fileRef != null && !fileRef[1].startsWith('{%');
 
-  return { headers, body, handler, responseRef };
+  return {
+    headers,
+    body: isFileRef ? '' : body,
+    bodyFileRef: isFileRef ? fileRef[1] : null,
+    handler,
+    responseRef,
+  };
+}
+
+/**
+ * `###` 与请求行之间允许出现的内容：空行、注释（doc tags / `@x = y` 变量）、
+ * `< {% ... %}` 前置脚本。返回从 i 起可跳过的行数，0 表示不是这类内容。
+ */
+function preambleLineWidth(lines: string[], i: number): number {
+  // 越过文件末尾必须停下 — 否则末尾的「空行」会被一直跳下去
+  if (i >= lines.length) return 0;
+  const text = lines[i].trim();
+  if (
+    text === '' ||
+    (isComment(text) && !text.startsWith('###')) ||
+    isFileVariableLine(text)
+  ) {
+    return 1;
+  }
+  // 前置脚本：< {% 开头，一直到含 %} 的那一行
+  if (/^<\s*\{%/.test(text)) {
+    let j = i;
+    while (j < lines.length && !lines[j].includes('%}')) j++;
+    return Math.min(j + 1, lines.length) - i;
+  }
+  return 0;
+}
+
+/**
+ * 未命名请求（上方没有 `###`）的前置行起点：请求行之上连续的空行与注释行
+ * （`# @no-redirect`、`// 说明` 等）在完整文法里属于这个请求，执行时要一起带上。
+ * 向上遇到 `###`、其它内容或文件开头为止。
+ */
+function preambleStart(lines: string[], reqLineIndex: number): number {
+  let i = reqLineIndex - 1;
+  while (i >= 0) {
+    const text = lines[i].trim();
+    const isSeparator = text.startsWith('###');
+    if (isSeparator) break;
+    if (text !== '' && !isComment(text) && !isFileVariableLine(text)) break;
+    i--;
+  }
+  return i + 1;
 }
 
 /**
  * 将 .http 源码按 `###` 分隔符拆分为请求块。
  */
 export function splitRequests(source: string): Block[] {
-  const lines = source.split('\n');
+  // CRLF 文件去掉行尾的 \r：否则 `header: value` 的正则匹配不上（`.` 吃不掉 \r，
+  // `$` 又只匹配串尾），整块解析不出任何 header / body。
+  const lines = source.split('\n').map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
   const blocks: Block[] = [];
 
   let i = 0;
   while (i < lines.length) {
-    // Skip blank lines and non-separator comments at the top
-    if (lines[i].trim() === '' || (lines[i].startsWith('#') && !lines[i].startsWith('###'))) {
+    // Skip blank lines, non-separator comments and `@name = value` declarations
+    const top = lines[i].trim();
+    if (!top.startsWith('###') && (top === '' || isComment(top) || isFileVariableLine(top))) {
       i++;
       continue;
     }
@@ -136,8 +235,9 @@ export function splitRequests(source: string): Block[] {
       const comment = lines[i].slice(3).trim();
       name = comment || null;
       i++;
-      // Skip blank lines between separator and request line
-      while (i < lines.length && lines[i].trim() === '') i++;
+      // 分隔符与请求行之间的空行 / 注释 / 前置脚本都跳过 —
+      // 只跳空行的话，带 `# @no-redirect` 的请求会被当成匿名块，名字就丢了
+      for (let w = preambleLineWidth(lines, i); w > 0; i += w, w = preambleLineWidth(lines, i));
       reqLineIndex = i;
     }
 
@@ -159,25 +259,37 @@ export function splitRequests(source: string): Block[] {
       continue;
     }
 
+    // 请求行的续行（规范 3.2.1.3 / 4.2.1）：缩进的非空行依次拼到 target 上，
+    // 首尾空白不算，续行里的注释行跳过
+    let contentStart = i + 1;
+    while (contentStart < lines.length && /^\s+\S/.test(lines[contentStart])) {
+      const continuation = lines[contentStart].trim();
+      if (!isComment(continuation)) target += continuation;
+      contentStart++;
+    }
+
     // Find end of this block: next ### or end of file
     let endLine = lines.length;
-    for (let j = i + 1; j < lines.length; j++) {
+    for (let j = contentStart; j < lines.length; j++) {
       if (lines[j].startsWith('###')) {
         endLine = j;
         break;
       }
     }
 
-    const blockBody = parseBlockBody(lines, reqLineIndex + 1, endLine);
+    const blockBody = parseBlockBody(lines, contentStart, endLine);
 
     blocks.push({
       name,
       startLine: name ? startLine : reqLineIndex,
+      // 有 `###` 时从分隔符起切；未命名请求把上方紧邻的注释 / 指令一并带上
+      sourceStartLine: name ? startLine : preambleStart(lines, reqLineIndex),
       endLine,
       method,
       target,
       headers: blockBody.headers,
       body: blockBody.body,
+      bodyFileRef: blockBody.bodyFileRef,
       handler: blockBody.handler,
       responseRef: blockBody.responseRef,
     });
@@ -190,7 +302,10 @@ export function splitRequests(source: string): Block[] {
 /**
  * 将 block 的表单数据序列化回 .http 文本。
  */
-export function serializeBlock(block: Pick<Block, 'method' | 'target' | 'headers' | 'body' | 'handler' | 'responseRef'>): string {
+export function serializeBlock(
+  block: Pick<Block, 'method' | 'target' | 'headers' | 'body' | 'handler' | 'responseRef'> &
+    Partial<Pick<Block, 'bodyFileRef'>>,
+): string {
   const lines: string[] = [];
 
   // 请求行
@@ -201,10 +316,13 @@ export function serializeBlock(block: Pick<Block, 'method' | 'target' | 'headers
     lines.push(`${h.name}: ${h.value}`);
   }
 
-  // body
+  // body（来自文件时写成 `< file`）
   if (block.body) {
     lines.push('');
     lines.push(block.body);
+  } else if (block.bodyFileRef) {
+    lines.push('');
+    lines.push(`< ${block.bodyFileRef}`);
   }
 
   // handler

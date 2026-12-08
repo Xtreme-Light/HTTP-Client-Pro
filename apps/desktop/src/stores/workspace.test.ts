@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 import { useWorkspaceStore, isUntitledPath } from './workspace';
 import { useRequestStore } from './request';
+import { useRequestsStore } from './requests';
 import { useSettingsStore } from './settings';
 
 /** 内存虚拟文件系统 — 模拟 Tauri 侧的文件读写 */
@@ -329,5 +330,182 @@ describe('workspace store tab capacity eviction', () => {
     expect(ws.getTab('__settings__')).toBeDefined();
     expect(ws.getTab('__example_get__')).toBeDefined();
     expect(ws.tabs.filter((t) => t.type === 'file').length).toBeLessThanOrEqual(2);
+  });
+});
+
+/** 在请求集合里登记一次执行（模拟用户跑过这个请求） */
+function recordRun(identityKey: string, filePath: string | null) {
+  useRequestsStore().startRun({
+    identityKey,
+    name: null,
+    method: 'GET',
+    target: 'http://x/',
+    filePath,
+    source: '',
+  });
+}
+
+describe('workspace store rename sync (sidebar 重命名)', () => {
+  it('makes the open tab follow the renamed file so a later save writes to the new path', async () => {
+    const ws = useWorkspaceStore();
+    ws.addRoot('/ws', 'Default');
+    await ws.openFile('/ws/Untitled.http', 'Untitled.http', '### hello');
+    ws.updateActiveContent('### edited');
+    ws.markDirty();
+
+    ws.syncRenamedPath('/ws/Untitled.http', '/ws/login.http');
+
+    expect(ws.tabs).toHaveLength(1);
+    // 路径与显示名跟随，内容和未保存标记都保留
+    expect(ws.tabs[0]).toMatchObject({
+      path: '/ws/login.http', name: 'login.http', content: '### edited', isDirty: true,
+    });
+    expect(ws.currentFilePath).toBe('/ws/login.http');
+    expect(localStorage.getItem('http-client-pro:current-file')).toBe('/ws/login.http');
+
+    // 回归：重命名后保存必须落到新路径，不能把旧文件名 Untitled.http 重新建出来
+    expect(await ws.saveTab()).toBe(true);
+    expect(vfs.files.get('/ws/login.http')).toBe('### edited');
+    expect(vfs.files.has('/ws/Untitled.http')).toBe(false);
+    expect(ws.isDirty).toBe(false);
+  });
+
+  it('retargets every tab under a renamed directory and leaves unrelated tabs alone', async () => {
+    const ws = useWorkspaceStore();
+    await ws.openFile('/ws/api/v1.http', 'v1.http', '### v1');
+    await ws.openFile('/ws/api/sub/v2.http', 'v2.http', '### v2');
+    await ws.openFile('/ws/other.http', 'other.http', '### other');
+    ws.openSettings();
+    ws.switchTab('/ws/api/v1.http');
+
+    ws.syncRenamedPath('/ws/api', '/ws/apis');
+
+    expect(ws.tabs.map((t) => t.path)).toEqual([
+      '/ws/apis/v1.http', '/ws/apis/sub/v2.http', '/ws/other.http', '__settings__',
+    ]);
+    // 子文件只是换了目录，显示名不变
+    expect(ws.tabs[0].name).toBe('v1.http');
+    expect(ws.tabs[1].name).toBe('v2.http');
+    expect(ws.currentFilePath).toBe('/ws/apis/v1.http');
+  });
+
+  it('does not move focus when a background tab is renamed', async () => {
+    const ws = useWorkspaceStore();
+    await ws.openFile('/ws/a.http', 'a.http', '### a');
+    await ws.openFile('/ws/b.http', 'b.http', '### b');
+
+    ws.syncRenamedPath('/ws/a.http', '/ws/renamed.http');
+
+    expect(ws.currentFilePath).toBe('/ws/b.http');
+    expect(ws.getTab('/ws/renamed.http')?.name).toBe('renamed.http');
+    expect(ws.getTab('/ws/a.http')).toBeUndefined();
+  });
+
+  it('matches the old path regardless of separator', async () => {
+    const ws = useWorkspaceStore();
+    await ws.openFile('C:\\ws\\Untitled.http', 'Untitled.http', '### a');
+
+    ws.syncRenamedPath('C:/ws/Untitled.http', 'C:\\ws\\login.http');
+
+    expect(ws.tabs[0].path).toBe('C:/ws/login.http');
+    expect(ws.currentFilePath).toBe('C:/ws/login.http');
+  });
+
+  it('keeps request history attached to the renamed file', async () => {
+    recordRun('/ws/Untitled.http::登录', '/ws/Untitled.http');
+    recordRun('/ws/other.http::x', '/ws/other.http');
+    const ws = useWorkspaceStore();
+    await ws.openFile('/ws/Untitled.http', 'Untitled.http', '### hello');
+
+    ws.syncRenamedPath('/ws/Untitled.http', '/ws/login.http');
+
+    // 身份键跟着改，下一次执行才会归并到同一条记录而不是另起一条
+    expect(useRequestsStore().entries.map((e) => [e.filePath, e.identityKey])).toEqual([
+      ['/ws/other.http', '/ws/other.http::x'],
+      ['/ws/login.http', '/ws/login.http::登录'],
+    ]);
+  });
+
+  it('moves the workspace root when the root directory itself is renamed', () => {
+    const ws = useWorkspaceStore();
+    ws.addRoot('/ws', 'Default');
+    ws.addRoot('/home/me/api-tests', undefined, true);
+
+    ws.syncRenamedPath('/home/me/api-tests', '/home/me/api-tests-v2');
+
+    // 取自目录名的显示名跟随；别名 Default 保持不变
+    expect(ws.roots.map((r) => [r.name, r.path])).toEqual([
+      ['Default', '/ws'],
+      ['api-tests-v2', '/home/me/api-tests-v2'],
+    ]);
+    expect(JSON.parse(localStorage.getItem('http-client-pro:workspaces')!)).toHaveLength(2);
+  });
+});
+
+describe('workspace store untitled tab → saved file', () => {
+  it('saveTab moves requests registered under the temporary path to the saved file', async () => {
+    const ws = useWorkspaceStore();
+    ws.addRoot('/ws', 'Default');
+    await ws.createUntitledTab();
+    recordRun('untitled-1::登录', 'untitled-1');
+
+    await ws.saveTab();
+
+    expect(useRequestsStore().entries[0]).toMatchObject({
+      filePath: '/ws/Untitled.http',
+      identityKey: '/ws/Untitled.http::登录',
+    });
+  });
+});
+
+describe('workspace store delete sync (sidebar 删除)', () => {
+  it('closes clean tabs of a deleted file and keeps the ones with unsaved edits', async () => {
+    const ws = useWorkspaceStore();
+    await ws.openFile('/ws/a.http', 'a.http', '### a');
+    await ws.openFile('/ws/b.http', 'b.http', '### b');
+    ws.updateActiveContent('### unsaved');
+    ws.markDirty();
+    ws.switchTab('/ws/a.http');
+
+    ws.forgetDeletedPath('/ws/a.http');
+
+    // 被删的是激活标签 → 焦点落到剩余标签
+    expect(ws.tabs.map((t) => t.path)).toEqual(['/ws/b.http']);
+    expect(ws.currentFilePath).toBe('/ws/b.http');
+    expect(ws.isDirty).toBe(true);
+  });
+
+  it('closes every clean tab under a deleted directory', async () => {
+    const ws = useWorkspaceStore();
+    await ws.openFile('/ws/api/v1.http', 'v1.http', '### v1');
+    await ws.openFile('/ws/api/sub/v2.http', 'v2.http', '### v2');
+    await ws.openFile('/ws/other.http', 'other.http', '### other');
+
+    ws.forgetDeletedPath('/ws/api');
+
+    expect(ws.tabs.map((t) => t.path)).toEqual(['/ws/other.http']);
+    // 删的是非激活标签时焦点不动
+    expect(ws.currentFilePath).toBe('/ws/other.http');
+  });
+
+  it('removes a deleted root from the workspace list', async () => {
+    const ws = useWorkspaceStore();
+    ws.addRoot('/ws', 'Default');
+    await ws.openFile('/ws/a.http', 'a.http', '### a');
+
+    ws.forgetDeletedPath('/ws');
+
+    expect(ws.roots).toHaveLength(0);
+    expect(ws.tabs).toHaveLength(0);
+  });
+
+  it('keeps request history of deleted files (re-run falls back to the last snapshot)', async () => {
+    recordRun('/ws/a.http::登录', '/ws/a.http');
+    const ws = useWorkspaceStore();
+    await ws.openFile('/ws/a.http', 'a.http', '### a');
+
+    ws.forgetDeletedPath('/ws/a.http');
+
+    expect(useRequestsStore().entries[0]).toMatchObject({ filePath: '/ws/a.http' });
   });
 });
