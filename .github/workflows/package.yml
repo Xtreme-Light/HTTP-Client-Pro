@@ -146,10 +146,25 @@ jobs:
         with:
           fetch-depth: 0
 
+      # actions/checkout 检出带注释的 tag 时，拿 tag 对象的 SHA 与提交 SHA 比较，
+      # 不相等就按「ref 被移动过」用 +<commit>:refs/tags/<tag> 再抓一次，把本地的
+      # tag 引用改写成直接指向提交（等于轻量 tag），注释随之丢失 —— v0.4.1 ~ v0.6.0
+      # 的 Release 正文因此一直是提交信息。这里从远端把 tag 引用恢复成注释对象。
+      - name: Restore the annotated tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: git fetch --no-tags --force origin "+refs/tags/${TAG}:refs/tags/${TAG}"
+
       - name: Extract release notes from tag
         env:
           TAG: ${{ github.ref_name }}
         run: |
+          # 轻量 tag 没有注释，git 会拿提交信息顶替。宁可让发版失败，
+          # 也不要把提交信息当成更新说明发出去。
+          if [ "$(git cat-file -t "refs/tags/$TAG")" != "tag" ]; then
+            echo "::error title=Tag is not annotated::$TAG 不是带注释的 tag（git tag -a），没有可用的更新说明"
+            exit 1
+          fi
           git tag -l --format='%(contents)' "$TAG" > release-notes.md || true
           if [ ! -s release-notes.md ]; then
             echo "HTTP Client Pro $TAG 发布。" > release-notes.md
