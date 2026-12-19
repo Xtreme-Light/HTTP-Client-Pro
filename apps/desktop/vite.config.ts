@@ -1,4 +1,5 @@
-import { defineConfig } from 'vite';
+import { playwright } from '@vitest/browser-playwright';
+import { defineConfig } from 'vitest/config';
 import vue from '@vitejs/plugin-vue';
 
 const backendUrl = process.env.BACKEND_URL ?? 'http://localhost:8080';
@@ -41,8 +42,46 @@ export default defineConfig({
     ],
   },
   test: {
-    environment: 'happy-dom',
-    globals: true,
-    include: ['src/**/*.test.ts'],
+    projects: [
+      {
+        // 内联项目默认不加载这份配置文件，也就拿不到上面的 vue() 插件；extends: true 表示「在根配置的基础上」
+        extends: true,
+        test: {
+          // 单元测试、静态规则、运行时审计：happy-dom，没有布局引擎但快
+          name: 'unit',
+          environment: 'happy-dom',
+          globals: true,
+          include: ['src/**/*.test.ts'],
+          exclude: ['**/node_modules/**', '**/dist/**', 'src/**/*.browser.test.ts'],
+          // Vitest 默认把 .css 请求替换成空串（含 ?raw）；这里放行需要读源码做静态检查的样式表
+          css: { include: [/styles\/global\.css/] },
+        },
+      },
+      {
+        // 浏览器项目不 extends 根配置（只补上 vue 插件）：根配置里预构建的 Tauri 依赖
+        // 在浏览器测试服务里会被重复改写（__vite__injectQuery 重复声明），而界面规则用不到它们
+        plugins: [vue()],
+        test: {
+          // 浏览器规则：真实 Chrome，有布局引擎，才能量元素有没有重叠、溢出、被挡住
+          name: 'ui',
+          globals: true,
+          include: ['src/**/*.browser.test.ts'],
+          provider: 'playwright',
+          browser: {
+            enabled: true,
+            headless: true,
+            // 失败截图会写进 src/__screenshots__/；界面问题用文字描述得更准，不留图
+            screenshotFailures: false,
+            // 用机器上装好的 Chrome（UI_BROWSER_CHANNEL 可换，例如 chrome-beta）；不下载浏览器
+            provider: playwright({
+              launchOptions: { channel: process.env.UI_BROWSER_CHANNEL ?? 'chrome' },
+              contextOptions: { viewport: { width: 1200, height: 800 } },
+            }),
+            instances: [{ browser: 'chromium' }],
+            viewport: { width: 1200, height: 800 },
+          },
+        },
+      },
+    ],
   },
 });

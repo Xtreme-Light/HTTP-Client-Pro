@@ -160,15 +160,10 @@ async fn run_request(args: RunArgs) -> Result<ExitCode, CliError> {
         .unwrap_or_else(|| PathBuf::from("."));
     let env = load_env(args.env.as_deref(), args.env_file.as_deref(), &cwd)?;
     let dispatcher = Dispatcher::new();
-    let report = http_core::runner::run_parsed(
-        &file,
-        env,
-        &cwd,
-        args.request.as_deref(),
-        &dispatcher,
-    )
-    .await
-    .map_err(|e| CliError::Dispatch(e.to_string()))?;
+    let report =
+        http_core::runner::run_parsed(&file, env, &cwd, args.request.as_deref(), &dispatcher)
+            .await
+            .map_err(|e| CliError::Dispatch(e.to_string()))?;
     if args.json {
         print_report_json(&report);
     } else {
@@ -220,7 +215,12 @@ pub fn load_env(
 }
 
 fn print_report_json(report: &http_core::runner::FileReport) {
-    println!("{}", serde_json::to_string_pretty(report).unwrap());
+    // Serializing a plain report struct cannot fail in practice; if it ever
+    // does, print the reason instead of panicking.
+    match serde_json::to_string_pretty(report) {
+        Ok(json) => println!("{json}"),
+        Err(e) => eprintln!("failed to serialize report: {e}"),
+    }
 }
 
 fn print_report_human(report: &http_core::runner::FileReport) {

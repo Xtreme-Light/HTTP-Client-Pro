@@ -6,7 +6,7 @@
 
 - 解析 `.http` 文件，支持多个请求以 `###` 分隔
 - 全 HTTP method（GET/HEAD/POST/PUT/DELETE/CONNECT/PATCH/OPTIONS/TRACE）
-- 环境变量 `{{var}}` 替换（path / header / body）
+- 环境变量 `{{var}}` 替换（path / header / body）；右上角「环境变量」按钮里切换环境、增删改变量，改动即时生效并自动保存
 - 消息体文件引用 `< ./body.json` 与响应引用 `<> response.json`
 - Multipart `form-data` 自动拼装
 - 响应处理脚本 `> {% ... %}` 与前置脚本 `< {% ... %}`（QuickJS 沙箱执行，API 与 JetBrains HTTP Client 对齐：`client.test` / `client.global` / `client.global.headers` / `console.log`，桌面、CLI、Web、MCP 四端一致）
@@ -104,7 +104,8 @@ Authorization: Bearer {{token}}
 
 ## 桌面端（Tauri）
 
-Vue 3 + CodeMirror 6 + Tauri 2 桌面应用，提供三栏布局（编辑器 | 请求 | 响应）、行内执行按钮、JetBrains 风格 Console 输出、环境变量编辑器等。
+Vue 3 + CodeMirror 6 + Tauri 2 桌面应用：三栏布局（编辑器 | 请求集合 | 响应）、行内执行按钮、工作区文件树与多标签页、
+JetBrains 风格 Console 输出、8 套主题、应用内更新。
 
 ### 前置要求
 
@@ -153,12 +154,27 @@ pnpm tauri:build    # 输出到仓库根目录 target/release/bundle/（src-taur
 > 产出 `*.sig` 供 `latest.json` 使用。
 > CI 仅在推送 `v*` tag 时走这条路径，普通构建不依赖签名密钥。
 
-### 前端测试
+### 前端测试与界面规则
 
 ```bash
 cd apps/desktop
-pnpm test           # 运行 Vitest（443 tests / 27 files）
+pnpm test           # 单元测试 + 界面静态规则 + 运行时审计（712 tests / 50 files）
+pnpm test:ui        # 界面规则 · 真实浏览器：布局、遮挡、点击目标、键盘焦点（176 tests，需要本机 Chrome）
+pnpm ui:check       # 界面规则全套：静态规则 + 运行时审计 + 浏览器（CI 跑的就是它）
 ```
+
+界面问题不靠人盯，也不靠 AI。`pnpm ui:check` 会检查：按钮有没有绑事件、点了有没有效果、元素是否重叠或被裁切、
+点击目标是否够大、是否被挡住、console 是否报错、Esc 能否关闭弹层并把焦点还给触发元素。
+「点了有没有效果」除了在组件里逐个点，还会像 `pnpm dev` 一样在真实浏览器里、不替换文件系统地把整个应用的所有按钮
+（含右键菜单）真点一遍——按钮依赖的能力不存在时必须给出提示，不能没反应。规则说明见
+[TDD.md 的「界面审查规则」](./TDD.md#界面审查规则不依赖-ai)。
+
+### 界面规范
+
+界面的写法只有一种：外观用 `src/styles/controls.css` 里的共享控件类（按钮、图标按钮、菜单、徽标、输入框、空状态…），
+其余样式只用 `src/styles/global.css` 里的设计令牌（间距、圆角、阴影、层级、时长、控件高度），颜色全部来自主题变量，
+所以 8 套主题和字体缩放能一起生效。改界面前先读项目技能
+[`.zcode/skills/ui-ux/SKILL.md`](./.zcode/skills/ui-ux/SKILL.md)——里面有设计原则、改界面的流程、审查清单和令牌速查。
 
 ## Web 服务
 
@@ -392,7 +408,9 @@ POST http://{{host}}/api/items?nonce={{nonce}}
 
 - [spec.md](./spec.md) — HTTP Request in Editor 格式规范
 - [plan.md](./plan.md) — 实施计划与架构决策
-- [TDD.md](./TDD.md) — 测试驱动开发清单
+- [TDD.md](./TDD.md) — 测试驱动开发清单（含「界面审查规则」一节）
+- [BLUEPRINT.md](./BLUEPRINT.md) — 项目蓝图与实现状态（哪些做完了、哪些缺失）
+- [`.zcode/skills/ui-ux/`](./.zcode/skills/ui-ux/SKILL.md) — 界面规范技能：设计原则、令牌与共享控件速查、界面审查清单
 
 ## License
 

@@ -30,11 +30,40 @@ watch(
 );
 
 function statusClass(s: number): string {
-  if (s >= 200 && s < 300) return 'status-2xx';
-  if (s >= 300 && s < 400) return 'status-3xx';
-  if (s >= 400 && s < 500) return 'status-4xx';
-  return 'status-5xx';
+  if (s >= 200 && s < 300) return 'chip-safe';
+  if (s >= 300 && s < 400) return 'chip-write';
+  if (s >= 400 && s < 500) return 'chip-warn';
+  return 'chip-danger';
 }
+
+/* ================= Console / Request 页签 ================= */
+
+/** Tab 键的落点跟着键盘焦点走，其次是当前页签 */
+const focusedTab = ref<Tab | null>(null);
+
+function tabStop(): Tab {
+  return focusedTab.value ?? activeTab.value;
+}
+
+function selectTab(tab: Tab) {
+  activeTab.value = tab;
+}
+
+/** 页签上的键盘操作：← → 切换，Home / End 跳到首尾；切换后焦点跟着走 */
+function onTabKeydown(e: KeyboardEvent, tab: Tab) {
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+  e.preventDefault();
+  const target =
+    e.key === 'Home' ? 'console' : e.key === 'End' ? 'request' : tab === 'console' ? 'request' : 'console';
+  activeTab.value = target;
+  focusedTab.value = target;
+  void nextTick(() => {
+    tabsEl.value?.querySelector<HTMLElement>(`[data-tab="${target}"]`)?.focus();
+  });
+}
+
+const tabsEl = ref<HTMLElement>();
+
 
 // console 文本：JetBrains 风格（请求行 + 状态行 + 完整响应头 + body/落盘 + 摘要）
 const consoleText = computed(() => {
@@ -191,7 +220,7 @@ onUnmounted(() => {
   <div class="response-pane">
     <!-- 执行中 -->
     <div v-if="run && run.status === 'running'" class="state loading">
-      <span class="spinner" /> 请求执行中…
+      <span class="spinner" role="status" aria-label="请求执行中" /> 请求执行中…
     </div>
 
     <!-- 失败 -->
@@ -211,16 +240,29 @@ onUnmounted(() => {
         <input
           ref="searchInputEl"
           v-model="searchQuery"
-          class="find-input"
+          class="input input-sm find-input"
           type="text"
           placeholder="查找"
+          aria-label="在当前页签内查找"
         >
-        <span class="find-count">
+        <span class="find-count" aria-live="polite">
           {{ matchPositions.length ? currentMatch + 1 : 0 }}/{{ matchPositions.length }}
         </span>
-        <button class="find-btn" title="上一个（Shift+Enter）" @click="stepMatch(-1)">↑</button>
-        <button class="find-btn" title="下一个（Enter）" @click="stepMatch(1)">↓</button>
-        <button class="find-btn find-close" title="关闭（Esc）" @click="closeSearch">×</button>
+        <button
+          class="icon-btn"
+          title="上一个（Shift+Enter）"
+          aria-label="上一个匹配"
+          :disabled="matchPositions.length === 0"
+          @click="stepMatch(-1)"
+        >↑</button>
+        <button
+          class="icon-btn"
+          title="下一个（Enter）"
+          aria-label="下一个匹配"
+          :disabled="matchPositions.length === 0"
+          @click="stepMatch(1)"
+        >↓</button>
+        <button class="icon-btn find-close" title="关闭（Esc）" aria-label="关闭查找" @click="closeSearch">×</button>
       </div>
 
       <div v-if="viewingHistory" class="history-bar">
@@ -232,30 +274,48 @@ onUnmounted(() => {
       <div class="response-meta">
         <span
           v-if="run.httpStatus != null"
-          :class="['status-chip', statusClass(run.httpStatus)]"
+          :class="['chip', 'chip-lg', statusClass(run.httpStatus)]"
         >{{ run.httpStatus }}</span>
         <span class="elapsed">{{ run.elapsedMs }}ms</span>
-        <span class="url">{{ run.target }}</span>
+        <span class="url truncate" :title="run.target">{{ run.target }}</span>
       </div>
 
       <!-- Tabs -->
-      <div class="tabs">
-        <button :class="['tab', { active: activeTab === 'console' }]" @click="activeTab = 'console'">
+      <div ref="tabsEl" class="tabs" role="tablist" aria-label="响应视图">
+        <button
+          :class="['tab', { active: activeTab === 'console' }]"
+          role="tab"
+          data-tab="console"
+          :aria-selected="activeTab === 'console' ? 'true' : 'false'"
+          :tabindex="tabStop() === 'console' ? 0 : -1"
+          @focus="focusedTab = 'console'"
+          @click="selectTab('console')"
+          @keydown="onTabKeydown($event, 'console')"
+        >
           Console
         </button>
-        <button :class="['tab', { active: activeTab === 'request' }]" @click="activeTab = 'request'">
+        <button
+          :class="['tab', { active: activeTab === 'request' }]"
+          role="tab"
+          data-tab="request"
+          :aria-selected="activeTab === 'request' ? 'true' : 'false'"
+          :tabindex="tabStop() === 'request' ? 0 : -1"
+          @focus="focusedTab = 'request'"
+          @click="selectTab('request')"
+          @keydown="onTabKeydown($event, 'request')"
+        >
           Request
         </button>
       </div>
 
       <!-- Console tab -->
-      <div v-show="activeTab === 'console'" class="tab-content">
-        <pre ref="consoleViewerEl" class="console-viewer" tabindex="-1"><template v-for="(seg, i) in segments" :key="i"><span v-if="seg.cls" :class="seg.cls">{{ seg.text }}</span><template v-else>{{ seg.text }}</template></template></pre>
+      <div v-show="activeTab === 'console'" class="tab-content" role="tabpanel" aria-label="Console">
+        <pre ref="consoleViewerEl" class="console-viewer no-focus-ring" tabindex="-1"><template v-for="(seg, i) in segments" :key="i"><span v-if="seg.cls" :class="seg.cls">{{ seg.text }}</span><template v-else>{{ seg.text }}</template></template></pre>
       </div>
 
       <!-- Request tab -->
-      <div v-show="activeTab === 'request'" class="tab-content">
-        <pre ref="requestViewerEl" class="request-viewer" tabindex="-1"><template v-for="(seg, i) in segments" :key="i"><span v-if="seg.cls" :class="seg.cls">{{ seg.text }}</span><template v-else>{{ seg.text }}</template></template></pre>
+      <div v-show="activeTab === 'request'" class="tab-content" role="tabpanel" aria-label="Request">
+        <pre ref="requestViewerEl" class="request-viewer no-focus-ring" tabindex="-1"><template v-for="(seg, i) in segments" :key="i"><span v-if="seg.cls" :class="seg.cls">{{ seg.text }}</span><template v-else>{{ seg.text }}</template></template></pre>
       </div>
     </div>
 
@@ -267,9 +327,9 @@ onUnmounted(() => {
           <template v-for="(p, i) in runShortcutParts" :key="i">
             <kbd>{{ p }}</kbd><span v-if="i < runShortcutParts.length - 1">+</span>
           </template>
-          或点击编辑器中的 <strong>&#9654;</strong> 执行请求。
+          或点击编辑器中的 <strong>▶</strong> 执行请求。
         </p>
-        <p>或在 <strong>Requests</strong> 面板中选择一个请求查看其响应。</p>
+        <p>或在<strong>请求集合</strong>面板中选择一个请求，查看它的响应。</p>
       </div>
     </div>
   </div>
@@ -284,12 +344,14 @@ onUnmounted(() => {
   overflow: hidden;
 }
 
+/* ---- 状态视图：执行中 / 失败 / 空闲 ---- */
 .state {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 24px;
+  gap: var(--space-2);
+  padding: var(--space-5);
   color: var(--fg-muted);
+  line-height: 1.7;
 }
 
 .state.idle {
@@ -298,8 +360,6 @@ onUnmounted(() => {
   flex-direction: column;
   flex: 1;
 }
-
-.state.loading { color: var(--focus); }
 
 .state.error {
   flex-direction: column;
@@ -310,43 +370,32 @@ onUnmounted(() => {
 }
 
 .state.error pre {
-  margin: 4px 0;
+  margin: var(--space-1) 0;
+  color: var(--fg-secondary);
   white-space: pre-wrap;
   word-break: break-word;
 }
 
-.spinner {
-  width: 16px;
-  height: 16px;
-  flex: none;
-  border: 2px solid var(--border-strong);
-  border-top-color: var(--focus);
-  border-radius: 50%;
-  animation: spin 0.8s linear infinite;
+.idle-content p {
+  font-size: calc(13px * var(--font-scale, 1));
 }
-
-@keyframes spin { to { transform: rotate(360deg); } }
 
 .history-bar {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: var(--space-3);
   width: 100%;
   box-sizing: border-box;
-  padding: 4px 12px;
+  flex: none;
+  padding: var(--space-1) var(--space-3);
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
   font-size: calc(11px * var(--font-scale, 1));
   color: var(--fg-muted);
 }
 
-.link-btn {
-  border: none;
-  background: none;
-  color: var(--focus);
-  cursor: pointer;
-  font-size: calc(11px * var(--font-scale, 1));
-  padding: 0;
+.history-bar span {
+  flex: 1;
 }
 
 .response-content {
@@ -359,86 +408,52 @@ onUnmounted(() => {
 .response-meta {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 8px 12px;
+  gap: var(--space-3);
+  flex: none;
+  padding: var(--space-2) var(--space-3);
   border-bottom: 1px solid var(--border);
 }
 
-.status-chip {
-  padding: 2px 10px;
-  border-radius: 12px;
-  font-weight: 700;
-  font-size: calc(13px * var(--font-scale, 1));
+.elapsed {
+  flex: none;
+  font-size: calc(12px * var(--font-scale, 1));
+  color: var(--fg-muted);
 }
-
-.status-2xx { background: var(--chip-safe-bg); color: var(--chip-safe-fg); }
-.status-3xx { background: var(--chip-write-bg); color: var(--chip-write-fg); }
-.status-4xx { background: var(--chip-warn-bg); color: var(--chip-warn-fg); }
-.status-5xx { background: var(--chip-danger-bg); color: var(--chip-danger-fg); }
-
-.elapsed { font-size: calc(12px * var(--font-scale, 1)); color: var(--fg-muted); }
 
 .url {
   font-family: var(--font-editor);
   font-size: calc(11px * var(--font-scale, 1));
   color: var(--fg-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   flex: 1;
 }
 
 .tabs {
   display: flex;
+  flex: none;
   border-bottom: 1px solid var(--border);
   background: var(--bg-panel);
-}
-
-.tab {
-  padding: 4px 12px;
-  border: none;
-  background: none;
-  cursor: pointer;
-  font-size: calc(12px * var(--font-scale, 1));
-  color: var(--fg-muted);
-  border-bottom: 2px solid transparent;
-  transition: all 0.15s;
-}
-
-.tab:hover { color: var(--fg); }
-
-.tab.active {
-  color: var(--focus);
-  border-bottom-color: var(--focus);
-  background: var(--bg-base);
 }
 
 .tab-content {
   flex: 1;
   overflow: auto;
-  padding: 8px;
+  padding: var(--space-2);
 }
 
 .console-viewer,
 .request-viewer {
   background: var(--bg-input-deep);
   border: 1px solid var(--border-block);
-  border-radius: 6px;
-  padding: 8px;
+  border-radius: var(--radius-md);
+  padding: var(--space-2);
   overflow: auto;
-  font-size: calc(12px * var(--font-scale, 1));
-  /* 跟随界面字体设置（--font-ui），与 REQUESTS 等面板保持一致 */
-  font-family: var(--font-ui);
-  white-space: pre-wrap;
   margin: 0;
   min-height: 100%;
   box-sizing: border-box;
-}
-
-/* 点击可聚焦（查找快捷键路由依赖焦点位置），但不显示焦点框 */
-.console-viewer:focus-visible,
-.request-viewer:focus-visible {
-  outline: none;
+  font-size: calc(12px * var(--font-scale, 1));
+  /* 跟随界面字体设置（--font-ui），与请求集合等面板保持一致 */
+  font-family: var(--font-ui);
+  white-space: pre-wrap;
 }
 
 /* 页签内查找栏 */
@@ -446,23 +461,15 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 8px;
+  flex: none;
+  padding: var(--space-1) var(--space-2);
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
 }
 
 .find-input {
   width: 220px;
-  padding: 2px 8px;
-  border: 1px solid var(--border-block);
-  border-radius: 4px;
-  background: var(--bg-input-deep);
-  color: var(--fg);
-  font-size: calc(12px * var(--font-scale, 1));
-  outline: none;
 }
-
-.find-input:focus { border-color: var(--focus); }
 
 .find-count {
   min-width: 52px;
@@ -472,42 +479,18 @@ onUnmounted(() => {
   font-variant-numeric: tabular-nums;
 }
 
-.find-btn {
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: none;
-  color: var(--fg);
-  cursor: pointer;
-  font-size: calc(12px * var(--font-scale, 1));
-  line-height: 1;
-  padding: 3px 8px;
+.find-close {
+  font-size: calc(14px * var(--font-scale, 1));
 }
 
-.find-btn:hover { background: var(--bg-hover); }
-
-.find-close { font-size: calc(14px * var(--font-scale, 1)); }
-
-/* 命中高亮 — 黄色普通命中 / 橙色当前命中，深浅主题下均可见 */
+/* 命中高亮：普通命中 / 当前命中的底色来自主题令牌，当前命中再加一圈警示色描边 */
 .search-hit {
-  background: rgba(255, 213, 0, 0.32);
+  background: var(--search-hit);
   border-radius: 2px;
 }
 
 .search-hit.current {
-  background: rgba(255, 138, 0, 0.45);
-  outline: 1px solid rgba(255, 138, 0, 0.9);
-}
-
-.idle-content p {
-  color: var(--fg-muted);
-  font-size: calc(14px * var(--font-scale, 1));
-}
-
-kbd {
-  padding: 2px 6px;
-  border: 1px solid var(--border-strong);
-  border-radius: 3px;
-  font-size: calc(12px * var(--font-scale, 1));
-  background: var(--bg-panel);
+  background: var(--search-hit-current);
+  outline: 1px solid var(--warning);
 }
 </style>

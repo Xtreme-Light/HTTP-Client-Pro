@@ -24,6 +24,9 @@ import { blockToCurl } from '../lib/codemirror/http-to-curl';
 import { formatDocumentCommand } from '../lib/codemirror/format';
 import { gotoNextLineCommand } from '../lib/codemirror/commands';
 import { getKeymapScheme } from '../lib/keymaps';
+import { useContextMenu } from '../composables/useContextMenu';
+import { showAlert } from '../composables/useDialogs';
+import { saveWithFeedback } from '../composables/useFileSystem';
 
 const requestStore = useRequestStore();
 const envStore = useEnvironmentStore();
@@ -132,22 +135,19 @@ function onRunBlock(e: Event) {
 async function saveCurrentFile() {
   // 只读示例 / 设置标签页不可保存
   if (!workspaceStore.canSave) return;
-  try {
-    // 未命名标签页由 store 统一保存到默认工作区目录
-    await workspaceStore.saveTab();
-  } catch (e) {
-    alert(`Failed to save: ${e instanceof Error ? e.message : String(e)}`);
-  }
+  // 未命名标签页由 store 统一保存到默认工作区目录；没有文件系统或写入失败时会提示
+  await saveWithFeedback(workspaceStore);
 }
 
-// ---- 右键上下文菜单（复制为 cURL） ----
-interface CtxMenuState {
-  x: number;
-  y: number;
-  blockIndex: number;
-}
-const ctxMenu = ref<CtxMenuState | null>(null);
-const ctxMenuEl = ref<HTMLElement>();
+// ---- 右键上下文菜单（复制 / 复制为 cURL）：数据是请求块索引 ----
+const {
+  isOpen: ctxMenuOpen,
+  data: ctxBlockIndex,
+  menuEl: ctxMenuEl,
+  menuBind: ctxMenuBind,
+  open: openCtxMenu,
+  close: closeCtxMenu,
+} = useContextMenu<number>();
 
 function onContextMenu(e: MouseEvent) {
   if (!view) return;
@@ -160,7 +160,7 @@ function onContextMenu(e: MouseEvent) {
   const idx = requestStore.blocks.findIndex((b) => lineIdx >= b.startLine && lineIdx < b.endLine);
   if (idx < 0) return;
   e.preventDefault();
-  ctxMenu.value = { x: e.clientX, y: e.clientY, blockIndex: idx };
+  void openCtxMenu({ kind: 'point', x: e.clientX, y: e.clientY }, idx);
 }
 
 async function copyToClipboard(text: string): Promise<boolean> {
@@ -187,47 +187,36 @@ async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
+/** 复制并确认结果：剪贴板被拒绝且退路也不可用时要告诉用户，否则点了「复制」没有任何反应 */
+async function copyWithFeedback(text: string, what: string): Promise<void> {
+  if (!(await copyToClipboard(text))) {
+    void showAlert(`无法复制${what}：系统没有允许访问剪贴板。请在编辑器里手动选中文本复制。`, {
+      title: '复制失败',
+    });
+  }
+}
+
 async function copyAsCurl() {
-  const menu = ctxMenu.value;
-  ctxMenu.value = null;
-  if (!menu) return;
-  const block = requestStore.blocks[menu.blockIndex];
+  const blockIndex = ctxBlockIndex.value;
+  closeCtxMenu();
+  if (blockIndex === undefined) return;
+  const block = requestStore.blocks[blockIndex];
   if (!block) return;
   const curl = blockToCurl(block, { resolveVar: (name) => envStore.resolve(name) });
-  await copyToClipboard(curl);
+  await copyWithFeedback(curl, '为 cURL');
 }
 
 /** 复制该 block 的原始文本（按源文件行范围原样截取，不做重新序列化） */
 async function copyRawBlock() {
-  const menu = ctxMenu.value;
-  ctxMenu.value = null;
-  if (!menu) return;
-  const block = requestStore.blocks[menu.blockIndex];
+  const blockIndex = ctxBlockIndex.value;
+  closeCtxMenu();
+  if (blockIndex === undefined) return;
+  const block = requestStore.blocks[blockIndex];
   if (!block) return;
   const lines = requestStore.source.split('\n');
   const raw = lines.slice(block.sourceStartLine, block.endLine).join('\n');
-  await copyToClipboard(raw);
+  await copyWithFeedback(raw, '');
 }
-
-function onDocMouseDown(e: MouseEvent) {
-  if (!ctxMenu.value) return;
-  if (ctxMenuEl.value && e.target instanceof Node && ctxMenuEl.value.contains(e.target)) return;
-  ctxMenu.value = null;
-}
-
-function onCtxMenuEscKey(e: KeyboardEvent) {
-  if (e.key === 'Escape') ctxMenu.value = null;
-}
-
-watch(ctxMenu, (open) => {
-  if (open) {
-    document.addEventListener('mousedown', onDocMouseDown, true);
-    document.addEventListener('keydown', onCtxMenuEscKey);
-  } else {
-    document.removeEventListener('mousedown', onDocMouseDown, true);
-    document.removeEventListener('keydown', onCtxMenuEscKey);
-  }
-});
 
 // 按当前快捷键方案构建应用级编辑器绑定（运行/保存/格式化/跳到下一行）
 // Prec.high：defaultKeymap 在扩展数组里更靠前，优先级更高，
@@ -368,8 +357,6 @@ onUnmounted(() => {
   window.removeEventListener('shortcut:find', onShortcutEvent);
   window.removeEventListener('shortcut:undo', onShortcutEvent);
   window.removeEventListener('shortcut:redo', onShortcutEvent);
-  document.removeEventListener('mousedown', onDocMouseDown, true);
-  document.removeEventListener('keydown', onCtxMenuEscKey);
   unsubscribeRunStatus?.();
   view?.destroy();
   if (updateTimer) clearTimeout(updateTimer);
@@ -461,15 +448,9 @@ watch(
     <div ref="editorEl" class="editor-host" />
 
     <!-- 右键上下文菜单 -->
-    <div
-      v-if="ctxMenu"
-      ref="ctxMenuEl"
-      class="context-menu"
-      :style="{ left: ctxMenu.x + 'px', top: ctxMenu.y + 'px' }"
-      @click.stop
-    >
-      <button class="menu-item" @click="copyRawBlock">Copy</button>
-      <button class="menu-item" @click="copyAsCurl">Copy as cURL</button>
+    <div v-if="ctxMenuOpen" ref="ctxMenuEl" class="menu" v-bind="ctxMenuBind">
+      <button class="menu-item" role="menuitem" @click="copyRawBlock">复制</button>
+      <button class="menu-item" role="menuitem" @click="copyAsCurl">复制为 cURL</button>
     </div>
   </div>
 </template>
@@ -492,34 +473,8 @@ watch(
   height: 100%;
 }
 
+/* CodeMirror 自己管理焦点外观（光标即焦点指示）；全局焦点环规则不覆盖 .cm-content */
 .editor-pane :deep(.cm-focused) {
   outline: none;
-}
-
-.context-menu {
-  position: fixed;
-  background: var(--bg-chrome);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  box-shadow: 0 4px 12px var(--shadow);
-  padding: 4px 0;
-  z-index: 10000;
-  min-width: 140px;
-}
-
-.menu-item {
-  display: block;
-  width: 100%;
-  text-align: left;
-  padding: 4px 12px;
-  border: none;
-  background: none;
-  cursor: pointer;
-  font-size: calc(13px * var(--font-scale, 1));
-  color: var(--fg);
-}
-
-.menu-item:hover {
-  background: var(--bg-hover);
 }
 </style>

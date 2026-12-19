@@ -159,6 +159,17 @@ struct SseQuery {
     vars: Option<String>,
 }
 
+/// `json_data` only fails when serialization fails. The SSE stream element is
+/// `Result<Event, Infallible>` — there is no way to surface an error — so a
+/// serialization failure degrades to a plain-text error event instead of
+/// panicking.
+fn sse_json_event<T: serde::Serialize>(name: &'static str, payload: T) -> Event {
+    Event::default()
+        .event(name)
+        .json_data(payload)
+        .unwrap_or_else(|e| Event::default().event("error").data(e.to_string()))
+}
+
 /// `GET /sse/execute?src=<http-source>` — stream execution as SSE events.
 /// Currently emits a single `done` event with the captured DispatchResponse
 /// (no intermediate progress because http-core's dispatcher is synchronous
@@ -184,16 +195,13 @@ async fn execute_via_sse(
         let save_dir = query.save_dir.as_deref().map(std::path::Path::new);
         match run_first_request(&state, &src, &env).await {
             Ok(runs) => {
-                yield Ok(Event::default()
-                    .event("done")
-                    .json_data(http_core::run::single_run_to_wire(&runs, save_dir))
-                    .expect("json_data serializable"));
+                yield Ok(sse_json_event(
+                    "done",
+                    http_core::run::single_run_to_wire(&runs, save_dir),
+                ));
             }
             Err(e) => {
-                yield Ok(Event::default()
-                    .event("error")
-                    .json_data(serde_json::json!({ "error": e.to_string() }))
-                    .expect("json_data serializable"));
+                yield Ok(sse_json_event("error", serde_json::json!({ "error": e.to_string() })));
             }
         }
     };

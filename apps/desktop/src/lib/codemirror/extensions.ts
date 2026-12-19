@@ -73,32 +73,50 @@ export function variableDecoration(checkDefined: (name: string) => boolean) {
 }
 
 /**
- * Run 按钮 GutterMarker — 在 gutter 中显示绿色 ▶ 按钮。
+ * Run 按钮 GutterMarker — 在 gutter 中显示 ▶ 按钮。
  * 点击时通过 dispatchEvent 触发执行（bubbles: true 确保 EditorPane 能监听到）。
  * 根据执行状态在按钮右下角叠加徽标：执行中转圈动画，完成后绿√，失败红✕。
+ *
+ * 无障碍：带 role="button" 与说明文字；不进 Tab 顺序（tabindex=-1，否则每个请求块都会多一个
+ * Tab 停靠点），键盘用户用运行快捷键，读屏软件可在虚拟浏览里直接激活；点击或程序聚焦后
+ * Enter / 空格同样能触发。
  */
 class RunButtonMarker extends GutterMarker {
   constructor(readonly line: number, readonly status: RunStatus | undefined) { super(); }
 
+  private run(view: EditorView) {
+    // bubbles: true 让事件冒泡到 editorEl，使 EditorPane 的监听器能捕获
+    view.dom.dispatchEvent(new CustomEvent('cm-run-block', { detail: { line: this.line }, bubbles: true }));
+  }
+
   toDOM(view: EditorView): HTMLElement {
     const btn = document.createElement('div');
     btn.className = 'cm-run-btn';
+    btn.setAttribute('role', 'button');
+    btn.setAttribute('tabindex', '-1');
+    btn.setAttribute('aria-label', '运行此请求');
+    btn.title = '运行此请求';
     btn.textContent = '▶';
-    btn.title = 'Run this request';
 
     if (this.status) {
       const badge = document.createElement('span');
       badge.className = `cm-run-badge ${this.status}`;
       badge.textContent = this.status === 'done' ? '✓' : this.status === 'error' ? '✕' : '';
-      badge.title = this.status === 'running' ? 'Running' : this.status === 'done' ? 'Finished' : 'Failed';
+      badge.setAttribute('aria-hidden', 'true');
+      badge.title = this.status === 'running' ? '执行中' : this.status === 'done' ? '已完成' : '失败';
       btn.appendChild(badge);
     }
 
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      // bubbles: true 让事件冒泡到 editorEl，使 EditorPane 的监听器能捕获
-      view.dom.dispatchEvent(new CustomEvent('cm-run-block', { detail: { line: this.line }, bubbles: true }));
+      this.run(view);
+    });
+    btn.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.run(view);
     });
     return btn;
   }

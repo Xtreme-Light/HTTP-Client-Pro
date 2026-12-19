@@ -6,13 +6,11 @@ import { useRequestStore } from './stores/request';
 import { useRequestsStore } from './stores/requests';
 import { useSettingsStore } from './stores/settings';
 
-/** 内存虚拟文件系统 — 模拟 Tauri 侧的文件命令 */
-const vfs = vi.hoisted(() => ({
-  files: new Map<string, string>(),
-  calls: [] as string[],
-  /** 「另存为」对话框返回的路径 */
-  savePath: null as string | null,
-}));
+vi.mock('./lib/backend/fs', async () => {
+  const { vfs } = await import('./test/vfs');
+  return { getFs: () => vfs.fs };
+});
+
 
 vi.mock('./lib/backend/fs', () => ({
   getFs: () => ({
@@ -75,6 +73,7 @@ vi.mock('./composables/useRunCurrent', () => ({
 vi.mock('./lib/backend', () => ({ detectAdapter: () => ({}) }));
 
 import App from './App.vue';
+import { resetVfs, vfs } from './test/vfs';
 
 /** 编辑器等重型子组件与启动逻辑无关，直接桩掉 */
 const STUBS = {
@@ -82,6 +81,7 @@ const STUBS = {
   EditorPane: true,
   EditorTabBar: true,
   SettingsPane: true,
+  EnvironmentPane: true,
   ResponsePane: true,
   RequestPanel: true,
   Splitpanes: { template: '<div><slot /></div>' },
@@ -108,9 +108,7 @@ afterEach(() => {
 beforeEach(() => {
   setActivePinia(createPinia());
   localStorage.clear();
-  vfs.files.clear();
-  vfs.calls.length = 0;
-  vfs.savePath = null;
+  resetVfs();
   win.closeHandlers.length = 0;
   win.destroyed = 0;
 });

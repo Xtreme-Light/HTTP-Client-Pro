@@ -7,3 +7,9 @@ dist/
 .trae/
 # HTTP Client 输出重定向 / $historyFolder 落盘目录（测试与 CLI 运行产物）
 .http-history/
+# Vitest 浏览器模式下失败用例的截图附件（桌面端已关闭截图，留着以防被重新打开）
+.vitest-attachments/
+.ohmyrust/
+
+# ZCode 会话的计划产物（.zcode/skills 项目技能要进库，plans 不进）
+.zcode/plans/

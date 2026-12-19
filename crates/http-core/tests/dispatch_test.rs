@@ -460,14 +460,20 @@ async fn redirect_followed_by_default_but_not_with_tag() {
     let disp = Dispatcher::new();
     // Default: follow → final body and URL.
     let req = first_req(&format!("GET {}\n", server.url("/start")));
-    let res = disp.send_with(&req, &Environment::new(), None, &SendOptions::default()).await.unwrap();
+    let res = disp
+        .send_with(&req, &Environment::new(), None, &SendOptions::default())
+        .await
+        .unwrap();
     assert_eq!(res.status, 200);
     assert_eq!(res.url, server.url("/end"));
 
     // @no-redirect → the 302 is surfaced as-is.
     let req = first_req(&format!("# @no-redirect\nGET {}\n", server.url("/start")));
     let opts = SendOptions::from_request(&req);
-    let res = disp.send_with(&req, &Environment::new(), None, &opts).await.unwrap();
+    let res = disp
+        .send_with(&req, &Environment::new(), None, &opts)
+        .await
+        .unwrap();
     assert_eq!(res.status, 302);
     assert_eq!(res.header("Location"), Some("/end"));
 }
@@ -519,11 +525,16 @@ async fn no_cookie_jar_never_stores_or_replays_cookies() {
     let set = first_req(&format!("# @no-cookie-jar\nGET {}\n", server.url("/set")));
     let opts = SendOptions::from_request(&set);
     assert!(!opts.cookie_jar);
-    disp.send_with(&set, &Environment::new(), None, &opts).await.unwrap();
+    disp.send_with(&set, &Environment::new(), None, &opts)
+        .await
+        .unwrap();
 
     let get = first_req(&format!("# @no-cookie-jar\nGET {}\n", server.url("/check")));
     let opts = SendOptions::from_request(&get);
-    let res = disp.send_with(&get, &Environment::new(), None, &opts).await.unwrap();
+    let res = disp
+        .send_with(&get, &Environment::new(), None, &opts)
+        .await
+        .unwrap();
     // No mock matches a cookie-less /check → httpmock answers 404.
     assert_eq!(res.status, 404);
     check.assert_hits(0);
@@ -545,10 +556,19 @@ fn resp_of(body: &[u8]) -> DispatchResponse {
 #[tokio::test]
 async fn output_redirect_force_overwrites_existing_file() {
     let tmp = tempfile::tempdir().unwrap();
-    let redirect = OutputRedirect { path: "out.json".into(), force: true };
+    let redirect = OutputRedirect {
+        path: "out.json".into(),
+        force: true,
+    };
     // Pre-existing file is overwritten.
     std::fs::write(tmp.path().join("out.json"), b"old").unwrap();
-    let written = write_output_redirect(&resp_of(b"fresh"), &redirect, &Environment::new(), Some(tmp.path())).unwrap();
+    let written = write_output_redirect(
+        &resp_of(b"fresh"),
+        &redirect,
+        &Environment::new(),
+        Some(tmp.path()),
+    )
+    .unwrap();
     assert_eq!(written, tmp.path().join("out.json"));
     assert_eq!(std::fs::read(&written).unwrap(), b"fresh");
 }
@@ -556,7 +576,10 @@ async fn output_redirect_force_overwrites_existing_file() {
 #[tokio::test]
 async fn output_redirect_non_force_appends_numeric_suffix() {
     let tmp = tempfile::tempdir().unwrap();
-    let redirect = OutputRedirect { path: "out.json".into(), force: false };
+    let redirect = OutputRedirect {
+        path: "out.json".into(),
+        force: false,
+    };
     let env = Environment::new();
     let resp = resp_of(b"one");
     // First write: out.json.
@@ -575,9 +598,18 @@ async fn output_redirect_substitutes_env_and_creates_dirs() {
     let tmp = tempfile::tempdir().unwrap();
     let mut env = Environment::new();
     env.set_project_root(tmp.path());
-    let redirect = OutputRedirect { path: "{{$historyFolder}}/nested/r.json".into(), force: true };
+    let redirect = OutputRedirect {
+        path: "{{$historyFolder}}/nested/r.json".into(),
+        force: true,
+    };
     let written = write_output_redirect(&resp_of(b"body"), &redirect, &env, None).unwrap();
-    assert_eq!(written, tmp.path().join(".http-history").join("nested").join("r.json"));
+    assert_eq!(
+        written,
+        tmp.path()
+            .join(".http-history")
+            .join("nested")
+            .join("r.json")
+    );
     assert_eq!(std::fs::read(&written).unwrap(), b"body");
 }
 
@@ -659,12 +691,18 @@ fn missing_content_type_falls_back_to_body_sniffing() {
 #[test]
 fn server_supplied_file_name_cannot_escape_the_target_dir() {
     let res = resp_with(
-        &[("Content-Disposition", "attachment; filename=\"../../../etc/passwd\"")],
+        &[(
+            "Content-Disposition",
+            "attachment; filename=\"../../../etc/passwd\"",
+        )],
         b"x",
     );
     assert_eq!(suggested_file_name(&res), "passwd");
 
-    let mut dots = resp_with(&[("Content-Disposition", "attachment; filename=\"..\"")], b"x");
+    let mut dots = resp_with(
+        &[("Content-Disposition", "attachment; filename=\"..\"")],
+        b"x",
+    );
     dots.url = "https://x.test/".into(); // no usable URL segment either
     assert_eq!(suggested_file_name(&dots), "response.bin");
 }
@@ -675,7 +713,10 @@ fn save_binary_response_creates_the_dir_and_keeps_every_run() {
     let dir = tmp.path().join(".http-history");
     let res = resp_with(
         &[
-            ("Content-Disposition", "attachment; filename=\"错误信息.xlsx\""),
+            (
+                "Content-Disposition",
+                "attachment; filename=\"错误信息.xlsx\"",
+            ),
             ("Content-Type", XLSX_MIME),
         ],
         b"PK\x03\x04sheet",
@@ -731,7 +772,10 @@ fn response_to_wire_saves_binary_and_reports_the_deduped_name() {
     let dir = tmp.path().join(".http-history");
     let res = resp_with(
         &[
-            ("Content-Disposition", "attachment; filename=\"错误信息.xlsx\""),
+            (
+                "Content-Disposition",
+                "attachment; filename=\"错误信息.xlsx\"",
+            ),
             ("Content-Type", XLSX_MIME),
         ],
         b"PK\x03\x04sheet",

@@ -297,9 +297,12 @@ pub(crate) fn persist_outputs(
 pub fn single_run_to_wire(runs: &[SingleRun], save_dir: Option<&Path>) -> serde_json::Value {
     let wire_one = |run: &SingleRun| {
         let mut value = response_to_wire(&run.response, save_dir);
-        let obj = value
-            .as_object_mut()
-            .expect("response_to_wire builds an object");
+        // response_to_wire always returns an object; degrade instead of
+        // panicking if that invariant is ever broken.
+        let obj = match value.as_object_mut() {
+            Some(obj) => obj,
+            None => return value,
+        };
         obj.insert(
             "header_list".into(),
             serde_json::json!(run.response.headers),
@@ -326,12 +329,12 @@ pub fn single_run_to_wire(runs: &[SingleRun], save_dir: Option<&Path>) -> serde_
     };
     let mut wire = wire_one(last);
     if !earlier.is_empty() {
-        wire.as_object_mut()
-            .expect("wire value is an object")
-            .insert(
+        if let Some(obj) = wire.as_object_mut() {
+            obj.insert(
                 "iterations".into(),
                 serde_json::Value::Array(earlier.iter().map(wire_one).collect()),
             );
+        }
     }
     wire
 }

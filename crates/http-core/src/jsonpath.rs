@@ -149,11 +149,7 @@ fn apply(node: &Value, tok: &Token, out: &mut Vec<Value>) {
         }
         Token::Index(n) => {
             if let Value::Array(arr) = node {
-                let idx = if *n < 0 {
-                    arr.len() as i64 + n
-                } else {
-                    *n
-                };
+                let idx = if *n < 0 { arr.len() as i64 + n } else { *n };
                 if idx >= 0 && (idx as usize) < arr.len() {
                     out.push(arr[idx as usize].clone());
                 }

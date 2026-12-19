@@ -1,10 +1,18 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 import { nextTick } from 'vue';
 import { mount } from '@vue/test-utils';
 import EditorPane from './EditorPane.vue';
 import { useRequestStore } from '../stores/request';
 import { useEnvironmentStore } from '../stores/environment';
+
+/** 执行走 useRunCurrent；这里只观察「触发了哪一次执行」 */
+const runMock = vi.hoisted(() => ({ run: vi.fn() }));
+
+vi.mock('../composables/useRunCurrent', () => ({
+  setSourceFlusher: vi.fn(),
+  useRunCurrent: () => ({ run: runMock.run }),
+}));
 
 beforeEach(() => {
   setActivePinia(createPinia());
@@ -62,6 +70,33 @@ describe('EditorPane — {{var}} 装饰跟随环境变量', () => {
     await until(() => wrapper.find('.cm-var-defined').exists());
 
     expect(wrapper.find('.cm-var-defined').exists()).toBe(true);
+    wrapper.unmount();
+  });
+});
+
+describe('EditorPane — 行内运行按钮', () => {
+  beforeEach(() => {
+    runMock.run.mockReset();
+  });
+
+  it('带按钮语义与说明文字；点击和 Enter / 空格都触发对应请求块的执行', async () => {
+    useRequestStore().setSource('### first\nGET http://a/1\n\n### second\nGET http://a/2\n');
+    const wrapper = await mountEditor();
+    await until(() => wrapper.findAll('.cm-run-btn').length > 0);
+
+    const buttons = wrapper.findAll('.cm-run-btn');
+    // 不进 Tab 顺序：否则每个请求块都会多一个停靠点；键盘用户走运行快捷键
+    expect(buttons.map((b) => b.attributes('role'))).toEqual(['button', 'button']);
+    expect(buttons.every((b) => b.attributes('tabindex') === '-1')).toBe(true);
+    expect(buttons.every((b) => b.attributes('aria-label') === '运行此请求')).toBe(true);
+
+    buttons[0]!.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    expect(runMock.run).toHaveBeenLastCalledWith(0);
+    buttons[1]!.element.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+    expect(runMock.run).toHaveBeenLastCalledWith(1);
+    await buttons[1]!.trigger('click');
+    expect(runMock.run).toHaveBeenCalledTimes(3);
+    expect(runMock.run).toHaveBeenLastCalledWith(1);
     wrapper.unmount();
   });
 });

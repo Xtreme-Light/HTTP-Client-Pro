@@ -4,6 +4,13 @@ import { ref, computed, watch } from 'vue';
 const STORAGE_KEY = 'http-client-pro:envs';
 const CURRENT_KEY = 'http-client-pro:current-env';
 
+/** 把 `from` 这个键改名成 `to`，其余键的先后顺序不变 */
+function renameKey<T>(obj: Record<string, T>, from: string, to: string): Record<string, T> {
+  const out: Record<string, T> = {};
+  for (const [key, value] of Object.entries(obj)) out[key === from ? to : key] = value;
+  return out;
+}
+
 export const useEnvironmentStore = defineStore('environment', () => {
   const envs = ref<Record<string, Record<string, string>>>({
     dev: {},
@@ -47,9 +54,28 @@ export const useEnvironmentStore = defineStore('environment', () => {
   }
 
   function addEnv(name: string) {
-    if (!hasEnv(name)) {
-      envs.value[name] = {};
-    }
+    // `__proto__` 当键写进去改的是对象的原型，不是添加一个环境
+    if (name === '__proto__' || hasEnv(name)) return;
+    envs.value[name] = {};
+  }
+
+  /**
+   * 给当前环境里的变量改名。变量留在原来的位置——先删再加会把它挪到最后。
+   * 新名字已被占用时不动（校验在界面上做）。
+   */
+  function renameVar(oldKey: string, newKey: string) {
+    const name = current.value;
+    const env = name ? envs.value[name] : undefined;
+    if (!name || !env || !Object.prototype.hasOwnProperty.call(env, oldKey) || oldKey === newKey) return;
+    if (Object.prototype.hasOwnProperty.call(env, newKey)) return;
+    envs.value[name] = renameKey(env, oldKey, newKey);
+  }
+
+  /** 环境改名，位置不变，当前环境跟着走。新名字已被占用时不动。 */
+  function renameEnv(oldName: string, newName: string) {
+    if (!hasEnv(oldName) || !newName || newName === oldName || newName === '__proto__' || hasEnv(newName)) return;
+    envs.value = renameKey(envs.value, oldName, newName);
+    if (current.value === oldName) current.value = newName;
   }
 
   function removeEnv(name: string) {
@@ -123,7 +149,7 @@ export const useEnvironmentStore = defineStore('environment', () => {
   return {
     envs, current, vars, envNames,
     resolve, isDefined,
-    setCurrent, setVar, deleteVar, addEnv, removeEnv,
+    setCurrent, setVar, deleteVar, renameVar, addEnv, renameEnv, removeEnv,
     load, persist,
   };
 });

@@ -325,7 +325,11 @@ fn glue_client_test_records_pass_and_fail() {
     assert_eq!(tests[0].name, "status ok");
     assert!(tests[0].passed);
     assert!(!tests[1].passed);
-    assert!(tests[1].message.as_deref().unwrap().contains("expected false"));
+    assert!(tests[1]
+        .message
+        .as_deref()
+        .unwrap()
+        .contains("expected false"));
     // A failing assert *inside* a test is captured by the test, not a diagnostic.
     assert!(rt.diagnostics().is_empty());
 }
@@ -504,10 +508,7 @@ fn glue_request_iteration_and_template_value() {
         method: "GET".into(),
         url: "https://httpbin.org/get".into(),
         iteration: 2,
-        template_values: vec![
-            serde_json::json!("alpha"),
-            serde_json::json!({"id": 7}),
-        ],
+        template_values: vec![serde_json::json!("alpha"), serde_json::json!({"id": 7})],
         ..Default::default()
     };
     let env = Environment::new();

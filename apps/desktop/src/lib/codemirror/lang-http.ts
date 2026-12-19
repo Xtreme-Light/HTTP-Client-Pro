@@ -170,7 +170,10 @@ export const httpLanguage = StreamLanguage.define<StreamState>({
       return 'body';
     }
 
-    stream.eatSpace();
+    // 兜底：不属于任何状态的字符也必须往前走。停在原地会让 CodeMirror 抛
+    // 「Stream parser failed to advance stream」，整份文档的高亮都出不来。
+    // 触发过的真实输入：请求行之前的预请求脚本 `< {%`（见 lang-http.test.ts）
+    if (!stream.eatSpace()) stream.next();
     return null;
   },
   languageData: {

@@ -1,17 +1,26 @@
 <script setup lang="ts">
+/**
+ * FileTreeNode — 文件树的递归节点。一行的外观与键盘操作在 TreeNodeRow 里，
+ * 这里只负责展开子目录、把事件逐层往上传。
+ */
 import type { FileEntry } from '../stores/workspace';
+import type { MenuAnchor } from '../composables/useContextMenu';
+import TreeNodeRow from './TreeNodeRow.vue';
 
 const props = defineProps<{
   entry: FileEntry;
   expandedDirs: Set<string>;
   dirCache: Map<string, FileEntry[]>;
+  /** 相对工作区根目录的层级，根下的第一层为 1 */
   level?: number;
+  /** 当前标签页打开的文件路径；与 entry.path 相同的那一行标为「当前项」 */
+  activePath?: string | null;
 }>();
 
-defineEmits<{
-  'toggle-dir': [path: string];
+const emit = defineEmits<{
+  /** 点击或键盘激活：目录切换展开，文件打开 */
   'file-click': [entry: FileEntry];
-  'context-menu': [entry: FileEntry, event: MouseEvent];
+  'context-menu': [entry: FileEntry, anchor: MenuAnchor, keyboard: boolean];
 }>();
 
 const TEXT_EXTENSIONS = ['.http', '.md', '.txt', '.json', '.yaml', '.yml', '.xml', '.csv', '.log', '.ts', '.js', '.vue', '.rs'];
@@ -28,22 +37,21 @@ function getEntries(path: string): FileEntry[] {
 
 <template>
   <div class="tree-node-wrapper">
+    <TreeNodeRow
+      :name="entry.name"
+      :depth="(props.level ?? 1) + 1"
+      :is-dir="entry.isDir"
+      :expanded="expandedDirs.has(entry.path)"
+      :file-kind="isTextFile(entry.name) ? 'text' : 'other'"
+      :current="entry.path === props.activePath"
+      @activate="$emit('file-click', props.entry)"
+      @context-menu="(anchor, keyboard) => $emit('context-menu', props.entry, anchor, keyboard)"
+    />
     <div
-      class="tree-node"
-      :style="{ paddingLeft: (props.level ?? 1) * 16 + 4 + 'px' }"
-      @click="$emit('file-click', props.entry)"
-      @contextmenu.prevent.stop="$emit('context-menu', props.entry, $event)"
+      v-if="entry.isDir && expandedDirs.has(entry.path)"
+      class="children"
+      role="group"
     >
-      <span v-if="entry.isDir" class="toggle">
-        {{ expandedDirs.has(entry.path) ? '▼' : '▶' }}
-      </span>
-      <span v-else class="toggle-placeholder"></span>
-      <span class="file-icon" :class="entry.isDir ? 'folder-icon' : 'file-icon-leaf'">
-        {{ entry.isDir ? '📁' : (isTextFile(entry.name) ? '📄' : '⚙') }}
-      </span>
-      <span class="name">{{ entry.name }}</span>
-    </div>
-    <div v-if="entry.isDir && expandedDirs.has(entry.path)" class="children">
       <FileTreeNode
         v-for="child in getEntries(entry.path)"
         :key="child.path"
@@ -51,69 +59,27 @@ function getEntries(path: string): FileEntry[] {
         :expanded-dirs="expandedDirs"
         :dir-cache="dirCache"
         :level="(props.level ?? 1) + 1"
-        @toggle-dir="(path) => $emit('toggle-dir', path)"
+        :active-path="props.activePath"
         @file-click="(child) => $emit('file-click', child)"
-        @context-menu="(child, event) => $emit('context-menu', child, event)"
+        @context-menu="(child, anchor, keyboard) => $emit('context-menu', child, anchor, keyboard)"
       />
-      <div v-if="getEntries(entry.path).length === 0" class="empty-dir" :style="{ paddingLeft: (props.level ?? 1) * 16 + 24 + 'px' }">
-        (empty)
+      <div
+        v-if="getEntries(entry.path).length === 0"
+        class="empty-dir"
+        :style="{ paddingLeft: 8 + (props.level ?? 1) * 16 + 'px' }"
+      >
+        （空）
       </div>
     </div>
   </div>
 </template>
 
 <style scoped>
-.tree-node-wrapper {
-  /* wrapper for recursive node */
-}
-
-.tree-node {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
-  cursor: pointer;
-  font-size: calc(13px * var(--font-scale, 1));
-  color: var(--fg);
-}
-
-.tree-node:hover {
-  background: var(--bg-hover);
-}
-
-.toggle {
-  width: 12px;
-  font-size: calc(10px * var(--font-scale, 1));
-  color: var(--fg-muted);
-  text-align: center;
-  flex-shrink: 0;
-}
-
-.toggle-placeholder {
-  width: 12px;
-  flex-shrink: 0;
-}
-
-.file-icon {
-  font-size: calc(14px * var(--font-scale, 1));
-  flex-shrink: 0;
-}
-
-.name {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  flex: 1;
-}
-
 .empty-dir {
-  font-size: calc(11px * var(--font-scale, 1));
   color: var(--fg-muted);
+  font-size: calc(11px * var(--font-scale, 1));
   font-style: italic;
-  padding: 2px 0;
-}
-
-.children {
-  /* nothing special */
+  line-height: var(--control-h-md);
+  user-select: none;
 }
 </style>

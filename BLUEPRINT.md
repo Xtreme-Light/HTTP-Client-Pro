@@ -1,6 +1,6 @@
 # HTTP Client Pro — 项目蓝图与实现状态
 
-> 更新日期：2026-12-08（对齐版本 v0.6.0）
+> 更新日期：2026-12-12（代码在 v0.6.0 基础上，含尚未发版的界面规范与界面审查规则）
 > 依据：[plan.md](./plan.md) 实施计划 + [TDD.md](./TDD.md) 测试清单 + 代码库实际状态
 
 ## 概览
@@ -10,9 +10,9 @@ HTTP Client Pro 是一个支持 HTTP Request in Editor 格式（`.http` / `.rest
 | 指标 | 数值 |
 |---|---|
 | Rust 测试 | 4 个核心 crate 405 tests / 26 suites + 桌面 crate 7 tests（全绿） |
-| 前端测试 | 443 tests / 27 files（全绿） |
+| 前端测试 | 712 tests / 50 files（单元 + 界面静态规则 + 运行时审计）+ 浏览器规则 176 tests（全绿；`pnpm ui:check`） |
 | Rust workspace 成员 | 5（http-core、http-cli、http-web、http-mcp、src-tauri） |
-| 前端 | 15 组件 + 5 stores + 23 lib 模块 |
+| 前端 | 13 组件（全部已挂载）+ 5 stores + 5 composables + 23 lib 模块 |
 | 当前版本 | v0.6.0（Linux/Windows 安装包已通过 GitHub Release 分发；CI 未配置 macOS 构建） |
 | Release 二进制 | `http-client-pro-web` ≈ 6.9 MB；桌面安装包 deb/rpm/AppImage/msi/nsis + Windows 绿色版 |
 | 代码格式化 / Lint | `cargo clippy -D warnings` 全绿；`cargo fmt --check` 在 rustfmt 1.9.0 下对既有代码有格式差异（未处理）；前端经 `vue-tsc` 构建校验 + `vitest` |
@@ -106,9 +106,9 @@ HTTP Client Pro 是一个支持 HTTP Request in Editor 格式（`.http` / `.rest
 | Method 高亮 | ✅ 已完成 | method tag + CSS class |
 | `{{var}}` 装饰 | ✅ 已完成 | 已定义绿色 / 未定义红色波浪线 |
 | Run 按钮 + `Cmd/Ctrl+Enter` | ✅ 已完成 | keymap + 行内 ▶ 按钮 |
-| 响应面板 | ⚠️ 部分 | Console（JetBrains 风格输出）+ Request 两个页签；JSON 树 / HTML 预览对应的 `JsonTreeViewer` / `HtmlTreeViewer` 组件未被挂载，实际不可用 |
+| 响应面板 | ✅ 已完成 | Console（JetBrains 风格输出）+ Request 两个页签；JSON 树 / HTML 预览未实现（对应的未挂载遗留组件已删除） |
 | Console 与二进制响应 | ✅ 已完成 | 二进制响应落盘 `.http-history/`，JetBrains 风格 Console 渲染 |
-| 环境切换器 + 环境变量编辑器 | ✅ 已完成 | 顶栏下拉 + EnvironmentEditor.vue |
+| 环境切换器 + 环境变量编辑器 | ✅ 已完成 | 顶栏右上角「环境变量」按钮打开成一个标签页（`EnvironmentPane.vue`，和「设置」同一种工具页）：页签切换环境，新建 / 重命名 / 删除环境，添加 / 改名 / 改值 / 删除变量；改动即时生效并自动保存。原先没有入口的遗留组件 `EnvironmentEditor.vue` 已按界面规范重写并删除 |
 | Pinia stores | ✅ 已完成 | environment / request / requests / settings / workspace |
 | 平台适配 `lib/backend/` | ✅ 已完成 | `detectAdapter()`：Tauri IPC ↔ HTTP REST（`VITE_BACKEND_URL`） |
 | 桌面端 Tauri IPC 打通 | ✅ 已完成 | TauriAdapter + fs 命令 |
@@ -120,7 +120,12 @@ HTTP Client Pro 是一个支持 HTTP Request in Editor 格式（`.http` / `.rest
 | 查找与替换 | ✅ 已完成 | Editor / Console / Request 页签内查找 |
 | 自动补全 / 格式化 / cURL 转换 | ✅ 已完成 | `.http` 上下文补全、body JSON 格式化、<-> cURL 粘贴/复制 |
 | 请求示例菜单 | ✅ 已完成 | examples.ts 内置示例 |
-| Tailwind CSS + shadcn-vue | ❌ 未实现 | 使用 scoped CSS + CSS 变量 |
+| 设计令牌 + 共享控件 | ✅ 已完成 | `src/styles/global.css`：间距 `--space-1..6`、圆角、阴影、层级 `--z-dropdown` / `--z-modal`、时长、控件高度 `--control-h-sm/md/lg`；主色角色 `--primary*` / `--link` / `--ring` 由 `applyThemeVars()` 从 `--accent` 推导。`src/styles/controls.css`：`.btn` / `.icon-btn` / `.menu` / `.modal-*` / `.chip` / `.tab` / `<kbd>` / `.field` / `.input` / `.check-row` / `.empty-state` / `.spinner` 等共享类 |
+| 弹层与对话框 | ✅ 已完成 | `useContextMenu`（按实测尺寸钳制到窗口内、Esc、点击外部关闭、键盘唤出时焦点归还）、`useModal` + `BaseModal`（Esc、焦点圈定与归还、遮罩盖住整个窗口）、`useDialogs` + `AppDialogs`（取代全部 16 处系统 alert / confirm / prompt） |
+| 键盘操作 | ✅ 已完成 | 标签页、目录树、请求行可键盘操作；全局 `:focus-visible` 焦点环；弹层关闭后焦点回到触发元素 |
+| 界面审查规则 | ✅ 已完成 | 静态规则（`src/ui-rules`，16 条）+ 运行时审计（10 个 `*.audit.test.ts`）+ 真实浏览器规则（`*.browser.test.ts`，系统 Chrome）+ 真实环境点击审计（不替换文件系统，每个按钮含右键菜单真点一遍）；`pnpm ui:check`，CI 有独立一步。详见 [TDD.md](./TDD.md)「界面审查规则」 |
+| 界面规范技能 | ✅ 已完成 | `.zcode/skills/ui-ux/`：`SKILL.md`（原则、流程、常见写法、反模式）+ `references/checklist.md`（审查清单）+ `references/design-tokens.md`（令牌与共享控件速查） |
+| Tailwind CSS + shadcn-vue | ❌ 未实现 | 使用 scoped CSS + 设计令牌 + 共享控件类（`controls.css`），由静态规则约束 |
 | ECharts 耗时图表 | ❌ 未实现 | |
 | vue-virtual-scroller | ❌ 未实现 | 大响应体浏览未做 |
 | i18n 中/英 | ❌ 未实现 | `vue-i18n` 未集成 |
@@ -225,8 +230,11 @@ HTTP Client Pro 是一个支持 HTTP Request in Editor 格式（`.http` / `.rest
 
 | 目录 | 职责 |
 |---|---|
-| `src/components/` | EditorPane / RequestPanel / ResponsePane / EnvironmentEditor / SettingsPane / WorkspaceSidebar / EditorTabBar / FileTreeNode / TitleBar / UpdateDialog 等；另有 RequestToolbar / RequestPane / JsonTreeViewer(+Node) / HtmlTreeViewer 五个组件未被任何页面挂载（遗留代码） |
-| `src/composables/` | useRunCurrent 等 |
+| `src/components/` | 已挂载的 13 个：AppDialogs / BaseModal / EditorPane / EditorTabBar / EnvironmentPane（环境变量）/ FileTreeNode / TreeNodeRow / RequestPanel / ResponsePane / SettingsPane / TitleBar / UpdateDialog / WorkspaceSidebar。未挂载的遗留组件（RequestToolbar / RequestPane / JsonTreeViewer(+Node) / HtmlTreeViewer）已删除 |
+| `src/composables/` | useRunCurrent（执行）、useContextMenu（右键 / 下拉菜单）、useModal（对话框行为）、useDialogs（全局提示 / 确认 / 输入）、useFileSystem（`requireFs` / `saveWithFeedback`：要用文件系统的用户操作统一入口，没有桌面壳时给出提示） |
+| `src/styles/` | `global.css`（主题变量 + 设计令牌 + 全局基础规则）、`controls.css`（共享控件类） |
+| `src/ui-rules/` | 界面静态规则引擎 + 自检 |
+| `src/test/` | 测试夹具（mount / vfs / dialogs / events / clipboard）、运行时审计器（audit.ts）、例外清单（ui-allowlist.ts）、浏览器规则（browser/） |
 | `src/stores/` | environment / request / requests / settings / workspace |
 | `src/lib/backend/` | http.ts / tauri.ts / fs.ts + detectAdapter |
 | `src/lib/codemirror/` | lang-http / extensions / editor-theme / completions / commands / format / curl-to-http / http-to-curl / run-status |
@@ -249,7 +257,7 @@ HTTP Client Pro 是一个支持 HTTP Request in Editor 格式（`.http` / `.rest
 
 6. **ECharts 耗时图表** — 响应耗时直方图
 7. **vue-virtual-scroller** — 大响应体浏览
-8. **Tailwind CSS + shadcn-vue** — 当前 scoped CSS 够用但扩展性差
+8. **Tailwind CSS + shadcn-vue** — 当前 scoped CSS + 设计令牌 + 共享控件类够用，且有静态规则约束
 9. **oxlint + husky** — 前端 Lint 链
 
 ### 低优先级（打磨）
@@ -257,6 +265,8 @@ HTTP Client Pro 是一个支持 HTTP Request in Editor 格式（`.http` / `.rest
 10. **性能基准** — 大 `.http` 文件、大响应体
 11. **文件监听** — 磁盘文件被外部修改后不会自动刷新（`notify` 未集成）
 12. **curl 导入的边角** — 已支持 `-F` / `-d @file`；`--data-urlencode` 等少数选项仍未转换
+14. **弱色文字的对比度** — `--fg-muted` 在 dracula / solarized-light / nord / one-dark-pro 四套主题下不到 4.5:1；
+    界面审查规则目前查不了对比度（机器规则只量结构与行为）
 
 ---
 
@@ -268,8 +278,10 @@ cargo test --workspace           # 412 tests / 26 suites（桌面 crate 的 7 �
 # 缺 Tauri 链接环境时只跑 4 个核心 crate：
 cargo test -p http-core -p http-cli -p http-web -p http-mcp --all-features   # 405 tests / 26 suites
 
-# 前端测试
-cd apps/desktop && pnpm test     # 443 tests / 27 files
+# 前端测试（单元 + 界面静态规则 + 运行时审计）
+cd apps/desktop && pnpm test     # 712 tests / 50 files
+# 界面规则全套（含真实浏览器里的布局 / 键盘焦点检查，需要本机 Chrome）
+cd apps/desktop && pnpm ui:check # 122 + 176 tests
 
 # Web 后端
 cargo run -p http-web --bin http-client-pro-web  # :8080

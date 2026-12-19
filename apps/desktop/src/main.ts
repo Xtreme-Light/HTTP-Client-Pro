@@ -3,6 +3,7 @@ import { createPinia } from 'pinia';
 import App from './App.vue';
 import { useSettingsStore } from './stores/settings';
 import './styles/global.css';
+import './styles/controls.css';
 
 const app = createApp(App);
 app.use(createPinia());

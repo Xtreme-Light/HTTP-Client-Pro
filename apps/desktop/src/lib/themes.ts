@@ -46,6 +46,10 @@ export interface UiThemeVars {
   'danger-border': string;
   'warning': string;
 
+  /* 响应面板内查找的命中高亮（普通命中 / 当前命中） */
+  'search-hit': string;
+  'search-hit-current': string;
+
   /* 滚动条与分割条 */
   'scrollbar': string;
   'scrollbar-hover': string;
@@ -165,6 +169,8 @@ const darkBase: UiThemeVars = {
   'danger-bg': '#3c2a2a',
   'danger-border': '#5a3a3a',
   'warning': '#e2c08d',
+  'search-hit': 'rgba(255, 213, 0, 0.32)',
+  'search-hit-current': 'rgba(255, 138, 0, 0.45)',
   'scrollbar': '#424242',
   'scrollbar-hover': '#4f4f4f',
   'splitter': '#2b2b2b',
@@ -221,6 +227,8 @@ const lightBase: UiThemeVars = {
   'danger-bg': '#fbeae8',
   'danger-border': '#e5b3ad',
   'warning': '#bf8803',
+  'search-hit': 'rgba(255, 196, 0, 0.45)',
+  'search-hit-current': 'rgba(255, 110, 0, 0.55)',
   'scrollbar': '#c1c1c1',
   'scrollbar-hover': '#a8a8a8',
   'splitter': '#e5e5e5',
@@ -958,11 +966,118 @@ export function getEditorScheme(id: string): EditorScheme {
   return EDITOR_SCHEMES.find((s) => s.id === id) ?? EDITOR_SCHEMES[0];
 }
 
-/** 将主题变量应用到 documentElement（`--` 前缀自动补齐） */
+/* ------------------------------------------------------------------ */
+/* 主色角色：由强调色推导                                                */
+/* ------------------------------------------------------------------ */
+
+/** 主色按钮、激活指示等统一使用的角色变量（键名含 `--`） */
+export interface PrimaryRole {
+  '--primary': string;
+  '--primary-hover': string;
+  '--primary-fg': string;
+  '--primary-soft': string;
+  '--link': string;
+  '--ring': string;
+}
+
+function parseHex(color: string): [number, number, number] | null {
+  const hex = color.trim().replace(/^#/, '');
+  if (/^[0-9a-f]{3}$/i.test(hex)) {
+    return [0, 1, 2].map((i) => parseInt(hex[i]! + hex[i]!, 16) / 255) as [number, number, number];
+  }
+  if (/^[0-9a-f]{6}$/i.test(hex)) {
+    return [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255) as [number, number, number];
+  }
+  return null;
+}
+
+function parseRgb(color: string): [number, number, number] | null {
+  const m = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/i.exec(color.trim());
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])].map((v) => v / 255) as [number, number, number];
+}
+
+function parseColor(color: string): [number, number, number] | null {
+  return parseHex(color) ?? parseRgb(color);
+}
+
+function linearize(channel: number): number {
+  return channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+}
+
+/** WCAG 相对亮度（0 = 黑，1 = 白）。支持 `#rgb`、`#rrggbb`、`rgb()`；无法解析时为 NaN。 */
+export function relativeLuminance(color: string): number {
+  const rgb = parseColor(color);
+  if (!rgb) return NaN;
+  const [r, g, b] = rgb.map(linearize);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/** WCAG 对比度（1–21）。任一颜色无法解析时为 NaN。 */
+export function contrastRatio(a: string, b: string): number {
+  const la = relativeLuminance(a);
+  const lb = relativeLuminance(b);
+  if (Number.isNaN(la) || Number.isNaN(lb)) return NaN;
+  const [hi, lo] = la >= lb ? [la, lb] : [lb, la];
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+/** 把 `color` 向 `target`（0–1 分量）线性混合 `ratio`，返回 `#rrggbb`；无法解析时原样返回 */
+function mixHex(color: string, target: readonly [number, number, number], ratio: number): string {
+  const rgb = parseColor(color);
+  if (!rgb) return color;
+  const mixed = rgb.map((channel, i) =>
+    Math.round((channel + (target[i]! - channel) * ratio) * 255),
+  );
+  return '#' + mixed.map((v) => v.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * 从主题的强调色推导主色角色。强调色偏亮（深色主题的惯例）时按钮用深色文字、
+ * 悬停更亮；偏暗（浅色主题）时用白色文字、悬停更暗。阈值取 0.18：两侧的文字色
+ * 与底色的对比度都不低于 4.5:1。
+ */
+/**
+ * 链接色 = 主题的焦点蓝。它在主内容区或面板底色上对比度不足 4.5:1 时（暗色主题的 #007acc、
+ * Solarized Light 的蓝都偏低），向白 / 黑逐步混合到达标为止；焦点环用同一个值。
+ */
+function deriveLink(vars: Pick<UiThemeVars, 'focus' | 'bg-base' | 'bg-panel'>): string {
+  const base = vars.focus;
+  const backgrounds = [vars['bg-base'], vars['bg-panel']];
+  const passes = (color: string) => backgrounds.every((bg) => contrastRatio(color, bg) >= 4.5);
+  if (passes(base)) return base;
+  const towardWhite = relativeLuminance(vars['bg-base']) < 0.18;
+  const target = towardWhite ? ([1, 1, 1] as const) : ([0, 0, 0] as const);
+  for (let ratio = 0.04; ratio < 1; ratio += 0.04) {
+    const candidate = mixHex(base, target, ratio);
+    if (passes(candidate)) return candidate;
+  }
+  return towardWhite ? '#ffffff' : '#000000';
+}
+
+export function derivePrimary(vars: UiThemeVars): PrimaryRole {
+  const accent = vars.accent;
+  const luminance = relativeLuminance(accent);
+  const lightAccent = Number.isNaN(luminance) ? true : luminance >= 0.18;
+  const link = deriveLink(vars);
+  return {
+    '--primary': accent,
+    '--primary-hover': lightAccent ? mixHex(accent, [1, 1, 1], 0.12) : mixHex(accent, [0, 0, 0], 0.12),
+    '--primary-fg': lightAccent ? '#111111' : '#ffffff',
+    '--primary-soft': vars['accent-soft'],
+    '--link': link,
+    '--ring': link,
+  };
+}
+
+/** 将主题变量应用到 documentElement（`--` 前缀自动补齐），并写入推导出的主色角色 */
 export function applyThemeVars(vars: UiThemeVars) {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
   for (const [key, value] of Object.entries(vars)) {
     root.style.setProperty(`--${key}`, value);
+  }
+  for (const [key, value] of Object.entries(derivePrimary(vars))) {
+    root.style.setProperty(key, value);
   }
 }

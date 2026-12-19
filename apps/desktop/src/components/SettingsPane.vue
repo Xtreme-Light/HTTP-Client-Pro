@@ -208,29 +208,30 @@ onMounted(loadAbout);
   <div class="settings-pane">
     <div class="settings-layout">
       <!-- 左侧菜单 -->
-      <div class="settings-menu">
+      <nav class="settings-menu" aria-label="设置分区">
         <button
           v-for="m in menus"
           :key="m.key"
           class="settings-menu-item"
           :class="{ active: activeMenu === m.key }"
+          :aria-current="activeMenu === m.key ? 'true' : undefined"
           @click="activeMenu = m.key"
         >
           {{ m.label }}
         </button>
-      </div>
+      </nav>
 
       <!-- 右侧内容 -->
       <div class="settings-content">
         <!-- ============ 外观 ============ -->
         <div v-if="activeMenu === 'appearance'" class="settings-section">
-          <h3>外观</h3>
+          <h3 class="section-title">外观</h3>
 
           <div class="settings-grid">
             <!-- 主题 -->
             <div class="field col-6">
-              <label class="field-label">主题</label>
-              <select v-model="settings.themeId" class="select">
+              <label class="field-label" for="setting-theme">主题</label>
+              <select id="setting-theme" v-model="settings.themeId" class="select">
                 <optgroup label="基础主题">
                   <option v-for="t in builtinThemes" :key="t.id" :value="t.id">{{ t.name }}</option>
                 </optgroup>
@@ -242,8 +243,8 @@ onMounted(loadAbout);
 
             <!-- 编辑器 color scheme -->
             <div class="field col-6">
-              <label class="field-label">编辑器颜色方案（Color Scheme）</label>
-              <select v-model="settings.editorSchemeId" class="select">
+              <label class="field-label" for="setting-editor-scheme">编辑器颜色方案（Color Scheme）</label>
+              <select id="setting-editor-scheme" v-model="settings.editorSchemeId" class="select">
                 <option v-for="s in editorSchemeOptions" :key="s.id" :value="s.id">{{ s.name }}</option>
               </select>
               <div class="scheme-preview" :style="{ background: currentScheme.background }">
@@ -263,13 +264,16 @@ onMounted(loadAbout);
 
             <!-- 卡片式主题预览 -->
             <div class="field col-12">
-              <label class="field-label">主题预览</label>
-              <div class="theme-grid">
+              <div class="field-label">主题预览</div>
+              <!-- 一组里只能选一个：用单选语义，读屏软件会报「已选」 -->
+              <div class="theme-grid" role="radiogroup" aria-label="主题">
                 <button
                   v-for="t in UI_THEMES"
                   :key="t.id"
                   class="theme-card"
+                  role="radio"
                   :class="{ active: settings.themeId === t.id }"
+                  :aria-checked="settings.themeId === t.id ? 'true' : 'false'"
                   @click="selectTheme(t)"
                 >
                   <div class="theme-preview" :style="{ background: t.vars['bg-base'] }">
@@ -315,9 +319,9 @@ onMounted(loadAbout);
 
             <!-- 字体 -->
             <div class="field col-12">
-              <label class="field-label">界面字体</label>
+              <label class="field-label" for="setting-ui-font">界面字体</label>
               <div class="font-row">
-                <select v-model="fontSelect" class="select">
+                <select id="setting-ui-font" v-model="fontSelect" class="select">
                   <option value="">跟随系统默认</option>
                   <option
                     v-for="f in fontOptions"
@@ -333,22 +337,24 @@ onMounted(loadAbout);
                   class="input"
                   type="text"
                   placeholder="自定义字体名称，如 Inter"
+                  aria-label="自定义字体名称"
                 />
               </div>
-              <p class="field-hint">作用于全部界面文字（含 HISTORY、Console）与 Editor；「跟随系统默认」时 Editor 使用内置等宽字体。</p>
+              <p class="field-hint">作用于全部界面文字（含请求集合、Console）与编辑器；「跟随系统默认」时编辑器使用内置等宽字体。</p>
             </div>
 
             <div class="field col-6">
-              <label class="field-label">字体大小</label>
-              <select v-model="settings.fontSize" class="select">
+              <label class="field-label" for="setting-font-size">字体大小</label>
+              <select id="setting-font-size" v-model="settings.fontSize" class="select">
                 <option v-for="s in FONT_SIZES" :key="s" :value="s">{{ s }} px</option>
               </select>
-              <p class="field-hint">以 13px 为基准等比缩放全站文字（界面、Editor、HISTORY、Console）。</p>
+              <p class="field-hint">以 13px 为基准等比缩放全站文字（界面、编辑器、请求集合、Console）。</p>
             </div>
 
             <div class="field col-6">
-              <label class="field-label">字体回退（Fallback）</label>
+              <label class="field-label" for="setting-font-fallback">字体回退（Fallback）</label>
               <input
+                id="setting-font-fallback"
                 v-model="settings.uiFontFallback"
                 class="input"
                 type="text"
@@ -358,7 +364,7 @@ onMounted(loadAbout);
             </div>
 
             <div class="field col-12">
-              <label class="field-label">字体预览</label>
+              <div class="field-label">字体预览</div>
               <div class="font-preview" :style="{ fontFamily: previewFontFamily }">
                 <div class="font-preview-main">HTTP Client Pro 界面字体预览 The quick brown fox jumps over the lazy dog.</div>
                 <div class="font-preview-sub">0123456789 — {{ previewFontFamily }}</div>
@@ -369,12 +375,12 @@ onMounted(loadAbout);
 
         <!-- ============ 编辑器 ============ -->
         <div v-else-if="activeMenu === 'editor'" class="settings-section">
-          <h3>编辑器</h3>
+          <h3 class="section-title">编辑器</h3>
 
           <div class="settings-grid">
             <div class="field col-6">
-              <label class="field-label">行折叠（长行折行）</label>
-              <select v-model="settings.editorLineWrap" class="select">
+              <label class="field-label" for="setting-line-wrap">行折叠（长行折行）</label>
+              <select id="setting-line-wrap" v-model="settings.editorLineWrap" class="select">
                 <option :value="true">开启：超出宽度的内容折行显示</option>
                 <option :value="false">关闭：单行显示，横向滚动查看</option>
               </select>
@@ -385,12 +391,12 @@ onMounted(loadAbout);
 
         <!-- ============ 标签页 ============ -->
         <div v-else-if="activeMenu === 'tabs'" class="settings-section">
-          <h3>标签页</h3>
+          <h3 class="section-title">标签页</h3>
 
           <div class="settings-grid">
             <div class="field col-6">
-              <label class="field-label">标签页位置</label>
-              <select v-model="settings.tabPosition" class="select">
+              <label class="field-label" for="setting-tab-position">标签页位置</label>
+              <select id="setting-tab-position" v-model="settings.tabPosition" class="select">
                 <option v-for="o in tabPositionOptions" :key="o.value" :value="o.value">
                   {{ o.label }}
                 </option>
@@ -399,8 +405,13 @@ onMounted(loadAbout);
             </div>
 
             <div class="field col-6">
-              <label class="field-label">标签页展示方式</label>
-              <select v-model="settings.tabLayout" class="select" :disabled="settings.tabPosition !== 'top'">
+              <label class="field-label" for="setting-tab-layout">标签页展示方式</label>
+              <select
+                id="setting-tab-layout"
+                v-model="settings.tabLayout"
+                class="select"
+                :disabled="settings.tabPosition !== 'top'"
+              >
                 <option v-for="o in tabLayoutOptions" :key="o.value" :value="o.value">
                   {{ o.label }}
                 </option>
@@ -411,8 +422,9 @@ onMounted(loadAbout);
             </div>
 
             <div class="field col-6">
-              <label class="field-label">最大标签页数量</label>
+              <label class="field-label" for="setting-max-tabs">最大标签页数量</label>
               <input
+                id="setting-max-tabs"
                 v-model.number="settings.maxTabs"
                 class="input"
                 type="number"
@@ -431,12 +443,12 @@ onMounted(loadAbout);
 
         <!-- ============ 快捷键 ============ -->
         <div v-else-if="activeMenu === 'shortcuts'" class="settings-section">
-          <h3>快捷键</h3>
+          <h3 class="section-title">快捷键</h3>
 
           <div class="settings-grid">
             <div class="field col-6">
-              <label class="field-label">快捷键方案</label>
-              <select v-model="settings.keymapScheme" class="select">
+              <label class="field-label" for="setting-keymap">快捷键方案</label>
+              <select id="setting-keymap" v-model="settings.keymapScheme" class="select">
                 <option v-for="s in KEYMAP_SCHEME_LIST" :key="s.id" :value="s.id">
                   {{ s.name }}
                 </option>
@@ -467,11 +479,11 @@ onMounted(loadAbout);
 
         <!-- ============ 关于 ============ -->
         <div v-else-if="activeMenu === 'about'" class="settings-section">
-          <h3>关于我们</h3>
+          <h3 class="section-title">关于我们</h3>
 
           <div class="settings-grid">
             <div class="field col-6">
-              <label class="field-label">应用信息</label>
+              <div class="field-label">应用信息</div>
               <div class="about-app">
                 <div class="about-name">HTTP Client Pro</div>
                 <div class="about-version">版本 v{{ appVersion || '…' }}</div>
@@ -479,8 +491,8 @@ onMounted(loadAbout);
             </div>
 
             <div class="field col-6">
-              <label class="field-label">更新下载源</label>
-              <select v-model="settings.updateSource" class="select">
+              <label class="field-label" for="setting-update-source">更新下载源</label>
+              <select id="setting-update-source" v-model="settings.updateSource" class="select">
                 <option v-for="o in updateSourceOptions" :key="o.value" :value="o.value">
                   {{ o.label }}
                 </option>
@@ -492,8 +504,8 @@ onMounted(loadAbout);
 
             <div class="field col-12">
               <div class="changelog-header">
-                <label class="field-label">更新日志</label>
-                <button class="changelog-refresh" :disabled="changelogLoading" @click="loadChangelog">
+                <div class="field-label">更新日志</div>
+                <button class="btn btn-sm" :disabled="changelogLoading" @click="loadChangelog">
                   {{ changelogLoading ? '加载中…' : '刷新' }}
                 </button>
               </div>
@@ -522,9 +534,9 @@ onMounted(loadAbout);
     <!-- 底部按钮 -->
     <div class="settings-actions">
       <span v-if="isDirty" class="dirty-hint">有未应用的更改</span>
-      <button class="btn-close" @click="onClose">关闭</button>
-      <button class="btn-apply" :disabled="!isDirty" @click="onApply">应用</button>
-      <button class="btn-apply-close" :disabled="!isDirty" @click="onApplyAndClose">应用并关闭</button>
+      <button class="btn" @click="onClose">关闭</button>
+      <button class="btn" :disabled="!isDirty" @click="onApply">应用</button>
+      <button class="btn btn-primary" :disabled="!isDirty" @click="onApplyAndClose">应用并关闭</button>
     </div>
   </div>
 </template>
@@ -556,47 +568,47 @@ onMounted(loadAbout);
 .settings-menu-item {
   display: block;
   width: 100%;
+  min-height: var(--control-h-md);
   text-align: left;
-  padding: 6px 16px;
+  padding: var(--space-1) var(--space-4);
   border: none;
+  border-left: 2px solid transparent;
   background: none;
   color: var(--fg-secondary);
-  font-size: calc(13px * var(--font-scale, 1));
+  line-height: 1.5;
   cursor: pointer;
-  transition: background 0.15s;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
 }
 
 .settings-menu-item:hover {
   background: var(--bg-hover);
+  color: var(--fg);
 }
 
+/* 当前分区：主色竖条 + 加粗，与标签页的激活指示同色 */
 .settings-menu-item.active {
-  background: var(--bg-active);
+  background: var(--primary-soft);
+  border-left-color: var(--primary);
   color: var(--fg-strong);
-  border-left: 2px solid var(--accent);
 }
 
 .settings-content {
   flex: 1;
   overflow-y: auto;
-  padding: 16px 24px;
+  padding: var(--space-4) var(--space-5);
 }
 
 .settings-section {
   max-width: 1080px;
 }
 
-.settings-section h3 {
-  font-size: calc(16px * var(--font-scale, 1));
-  margin: 0 0 16px 0;
-  color: var(--fg);
-}
-
 /* ---------- 12 栏栅格布局 ---------- */
 .settings-grid {
   display: grid;
   grid-template-columns: repeat(12, minmax(0, 1fr));
-  column-gap: 16px;
+  column-gap: var(--space-4);
   row-gap: 18px;
 }
 
@@ -615,59 +627,20 @@ onMounted(loadAbout);
   }
 }
 
-/* ---------- 字段 ---------- */
-.field {
-  min-width: 0;
-}
-
-.field-label {
-  display: block;
-  font-size: calc(13px * var(--font-scale, 1));
-  font-weight: 600;
-  color: var(--fg-secondary);
-  margin-bottom: 6px;
-}
-
-.field-hint {
-  font-size: calc(12px * var(--font-scale, 1));
-  color: var(--fg-muted);
-  margin-top: 6px;
-}
-
-/* 下拉框与输入框统一尺寸：高 30px、圆角 4px */
-.select,
-.input {
-  width: 100%;
-  height: 30px;
-  box-sizing: border-box;
-  padding: 0 8px;
-  border: 1px solid var(--border-strong);
-  border-radius: 4px;
-  background: var(--bg-input);
-  color: var(--fg);
-  font-size: calc(13px * var(--font-scale, 1));
-  line-height: 28px;
-  outline: none;
-}
-
-.select:focus,
-.input:focus {
-  border-color: var(--focus);
-  box-shadow: 0 0 0 2px var(--focus-ring);
-}
+/* 字段（.field / .field-label / .field-hint）与输入框（.input / .select）用 controls.css 的共享定义 */
 
 /* 界面字体：下拉框与输入框各占 50% */
 .font-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 16px;
+  gap: var(--space-4);
 }
 
 /* ---------- 主题卡片：最少 2 列，最多 4 列 ---------- */
 .theme-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  gap: var(--space-3);
 }
 
 @media (min-width: 1100px) {
@@ -684,12 +657,16 @@ onMounted(loadAbout);
 
 .theme-card {
   border: 1px solid var(--border-strong);
-  border-radius: 6px;
+  border-radius: var(--radius-md);
   background: var(--bg-panel);
-  padding: 8px;
+  padding: var(--space-2);
+  color: inherit;
+  font-size: inherit;
   cursor: pointer;
   text-align: left;
-  transition: border-color 0.15s, box-shadow 0.15s;
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
 }
 
 .theme-card:hover {
@@ -697,12 +674,16 @@ onMounted(loadAbout);
 }
 
 .theme-card.active {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-soft);
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-soft);
+}
+
+.theme-card:focus-visible {
+  outline-offset: -2px;
 }
 
 .theme-preview {
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   overflow: hidden;
   border: 1px solid var(--border-block);
   height: 96px;
@@ -756,15 +737,20 @@ onMounted(loadAbout);
   display: flex;
   justify-content: space-between;
   align-items: baseline;
-  gap: 6px;
+  gap: var(--space-2);
   margin-top: 6px;
 }
 
+/* 名称过长时省略，绝不把来源说明挤出卡片 */
 .theme-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: calc(12px * var(--font-scale, 1));
   font-weight: 600;
   color: var(--fg);
-  white-space: nowrap;
 }
 
 .theme-source {
@@ -777,9 +763,8 @@ onMounted(loadAbout);
 
 /* ---------- scheme 预览 ---------- */
 .scheme-preview {
-  margin-top: 6px;
   padding: 6px 10px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-block);
   font-family: var(--font-editor);
   font-size: calc(12px * var(--font-scale, 1));
@@ -793,15 +778,15 @@ onMounted(loadAbout);
 /* 预览请求体底色（对应编辑器 .cm-body-line） */
 .scheme-body {
   padding: 0 6px;
-  border-radius: 3px;
+  border-radius: var(--radius-sm);
 }
 
 /* ---------- 字体预览 ---------- */
 .font-preview {
   border: 1px solid var(--border-block);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   background: var(--bg-input-deep);
-  padding: 10px 12px;
+  padding: var(--space-2) var(--space-3);
 }
 
 .font-preview-main {
@@ -838,8 +823,8 @@ onMounted(loadAbout);
 }
 
 .shortcut-table td {
-  padding: 5px 8px;
-  font-size: calc(13px * var(--font-scale, 1));
+  padding: var(--space-1) var(--space-2);
+  font-size: inherit;
   border-bottom: 1px solid var(--border);
 }
 
@@ -852,18 +837,6 @@ onMounted(loadAbout);
   white-space: nowrap;
 }
 
-.shortcut-keys kbd {
-  display: inline-block;
-  padding: 2px 7px;
-  border: 1px solid var(--border-strong);
-  border-bottom-width: 2px;
-  border-radius: 4px;
-  background: var(--bg-input);
-  color: var(--fg);
-  font-size: calc(11px * var(--font-scale, 1));
-  font-family: var(--font-editor);
-}
-
 .shortcut-keys .plus {
   color: var(--fg-muted);
   margin: 0 2px;
@@ -872,9 +845,9 @@ onMounted(loadAbout);
 /* ---------- 关于我们 ---------- */
 .about-app {
   border: 1px solid var(--border-block);
-  border-radius: 4px;
+  border-radius: var(--radius-md);
   background: var(--bg-panel);
-  padding: 8px 12px;
+  padding: var(--space-2) var(--space-3);
 }
 
 .about-name {
@@ -893,42 +866,16 @@ onMounted(loadAbout);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 6px;
-}
-
-.changelog-header .field-label {
-  margin-bottom: 0;
-}
-
-.changelog-refresh {
-  height: 24px;
-  padding: 0 12px;
-  border: 1px solid var(--border-strong);
-  border-radius: 4px;
-  background: var(--bg-button);
-  color: var(--fg-secondary);
-  font-size: calc(12px * var(--font-scale, 1));
-  cursor: pointer;
-  transition: background 0.15s, border-color 0.15s;
-}
-
-.changelog-refresh:hover:not(:disabled) {
-  background: var(--bg-button-hover);
-  border-color: var(--bg-button-hover);
-}
-
-.changelog-refresh:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
+  gap: var(--space-2);
 }
 
 .changelog-list {
   border: 1px solid var(--border-block);
-  border-radius: 4px;
+  border-radius: var(--radius-md);
   background: var(--bg-input-deep);
   max-height: 420px;
   overflow-y: auto;
-  padding: 8px 12px;
+  padding: var(--space-2) var(--space-3);
 }
 
 .changelog-empty {
@@ -951,9 +898,9 @@ onMounted(loadAbout);
 }
 
 .changelog-tag {
-  font-size: calc(13px * var(--font-scale, 1));
+  font-size: inherit;
   font-weight: 700;
-  color: var(--accent);
+  color: var(--primary);
   font-family: var(--font-editor);
 }
 
@@ -984,8 +931,8 @@ onMounted(loadAbout);
   display: flex;
   justify-content: flex-end;
   align-items: center;
-  gap: 8px;
-  padding: 8px 16px;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
   border-top: 1px solid var(--border);
   background: var(--bg-panel);
   flex-shrink: 0;
@@ -995,44 +942,5 @@ onMounted(loadAbout);
   margin-right: auto;
   font-size: calc(12px * var(--font-scale, 1));
   color: var(--warning);
-}
-
-.settings-actions button {
-  height: 30px;
-  box-sizing: border-box;
-  padding: 0 14px;
-  border: 1px solid var(--border-strong);
-  border-radius: 4px;
-  background: var(--bg-button);
-  color: var(--fg-secondary);
-  cursor: pointer;
-  font-size: calc(13px * var(--font-scale, 1));
-  transition: background 0.15s, border-color 0.15s;
-}
-
-.settings-actions button:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.btn-close:hover:not(:disabled) {
-  background: var(--bg-button-hover);
-  border-color: var(--bg-button-hover);
-}
-
-.btn-apply:hover:not(:disabled) {
-  background: var(--bg-button-hover);
-  border-color: var(--bg-button-hover);
-}
-
-.btn-apply-close {
-  background: var(--success);
-  color: var(--success-fg);
-  border-color: var(--success);
-}
-
-.btn-apply-close:hover:not(:disabled) {
-  background: var(--success-hover);
-  border-color: var(--success-hover);
 }
 </style>

@@ -1,6 +1,6 @@
 # 持续集成：每次 push / PR 跑测试与静态检查。
 # package.yml 只负责打包发版，不执行任何测试 — 回归在此之前不会被 CI 拦下。
-# - 前端：构建（含 vue-tsc 类型检查）+ vitest 单元测试；
+# - 前端：构建（含 vue-tsc 类型检查）+ vitest 单元测试 + 界面规则（静态规则、运行时审计、真实浏览器）；
 # - Rust：clippy（-D warnings）+ cargo test --workspace（含 src-tauri 的单元测试）。
 name: CI
 
@@ -24,6 +24,8 @@ jobs:
 
       # 与 package.yml 相同的 Linux 系统库：cargo test --workspace 要编译并链接
       # Tauri 壳 crate（src-tauri 是 workspace 成员），libclang-dev 供 rquickjs(bindgen) 使用。
+      # fonts-noto-cjk 只给界面规则用：浏览器项目要量中文文字的宽度，没有中文字体会渲染成方框，
+      # 量出来的结果就和开发机不一样。
       - name: Install Linux system dependencies
         run: |
           sudo apt-get update
@@ -31,7 +33,7 @@ jobs:
             build-essential curl wget file pkg-config \
             libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev \
             libsoup-3.0-dev libgtk-3-dev librsvg2-dev \
-            libxdo-dev libssl-dev libclang-dev
+            libxdo-dev libssl-dev libclang-dev fonts-noto-cjk
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -45,7 +47,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -60,6 +62,16 @@ jobs:
 
       - name: Frontend tests (vitest)
         run: pnpm --filter desktop test
+
+      # 界面规则：静态规则 + 运行时审计（happy-dom）+ 真实浏览器里的布局 / 键盘焦点检查。
+      # 浏览器项目用 runner 自带的 Google Chrome，不下载 Chromium。
+      - name: UI rules (static rules, runtime audit, real browser)
+        run: |
+          google-chrome --version
+          pnpm --filter desktop ui:check
+
+      - name: Rust fmt
+        run: cargo fmt --all -- --check
 
       - name: Rust lint (clippy)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings

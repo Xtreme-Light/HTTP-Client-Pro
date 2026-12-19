@@ -130,6 +130,13 @@ export function buildEditorTheme(scheme: EditorScheme): Extension {
       transition: 'background 0.15s',
       position: 'relative',
     },
+    // 可点范围向外扩到 24×24（点击目标的最小尺寸）。按钮本体保持 20×20：
+    // 行高只有 21px，再大会和相邻请求块的运行按钮连成一片
+    '.cm-run-btn::before': {
+      content: '""',
+      position: 'absolute',
+      inset: '-2px',
+    },
     '.cm-run-btn:hover': {
       background: scheme.accentSoft,
     },

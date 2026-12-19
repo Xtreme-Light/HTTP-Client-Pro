@@ -112,7 +112,7 @@ async fn download_and_install_update(
                     json!({ "chunk": chunk, "total": total }),
                 );
             },
-            || {}
+            || {},
         )
         .await
         .map_err(|e| format!("下载更新失败: {e}"))?;
@@ -213,7 +213,11 @@ async fn execute_http(
 /// 将 RequestTarget 转换为可读字符串。
 fn target_to_string(target: &RequestTarget) -> String {
     match target {
-        RequestTarget::Origin { path, query, fragment } => {
+        RequestTarget::Origin {
+            path,
+            query,
+            fragment,
+        } => {
             let mut s = path.clone();
             if let Some(q) = query {
                 s.push('?');
@@ -225,7 +229,13 @@ fn target_to_string(target: &RequestTarget) -> String {
             }
             s
         }
-        RequestTarget::Absolute { scheme, authority, path, query, fragment } => {
+        RequestTarget::Absolute {
+            scheme,
+            authority,
+            path,
+            query,
+            fragment,
+        } => {
             let mut s = String::new();
             if let Some(sc) = scheme {
                 s.push_str(sc);
@@ -289,10 +299,7 @@ fn list_dir(path: String) -> Result<Value, String> {
         if name.starts_with('.') {
             continue;
         }
-        let is_dir = entry
-            .file_type()
-            .map(|t| t.is_dir())
-            .unwrap_or(false);
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
         let full_path = entry.path().to_string_lossy().into_owned();
         let meta = entry.metadata().ok();
         let modified_at = meta
@@ -300,7 +307,11 @@ fn list_dir(path: String) -> Result<Value, String> {
             .map(|m| system_time_to_ms(m.modified()))
             .unwrap_or(0);
         // 部分文件系统不提供创建时间 — 回退到修改时间，避免前端排序把它们全部堆到最前/最后
-        let created_at = match meta.as_ref().map(|m| system_time_to_ms(m.created())).unwrap_or(0) {
+        let created_at = match meta
+            .as_ref()
+            .map(|m| system_time_to_ms(m.created()))
+            .unwrap_or(0)
+        {
             0 => modified_at,
             v => v,
         };
@@ -441,7 +452,7 @@ fn reveal_in_file_manager(path: String) -> Result<(), String> {
 }
 
 fn main() {
-    tauri::Builder::default()
+    let result = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -468,8 +479,12 @@ fn main() {
             download_and_install_update,
             fetch_json
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .run(tauri::generate_context!());
+
+    if let Err(error) = result {
+        eprintln!("error while running tauri application: {error}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]

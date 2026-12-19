@@ -56,7 +56,12 @@ pub fn resolve_dynamic(name: &str, env: &Environment) -> Option<VarValue> {
             .then(|| VarValue::Str(env.project_root().to_string_lossy().into_owned())),
         "$historyFolder" => args.is_none().then(|| {
             let dir = env.project_root().join(".http-history");
-            let _ = std::fs::create_dir_all(&dir);
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                // Best effort: the folder is (re)created by the next `>>`
+                // write anyway, but losing this error would surface later as
+                // a confusing write failure.
+                tracing::warn!("cannot create history folder {}: {e}", dir.display());
+            }
             VarValue::Str(dir.to_string_lossy().into_owned())
         }),
         "$random.integer" => args.and_then(integer_from_args),
@@ -124,10 +129,11 @@ fn length_from_args(args: &str) -> Option<usize> {
 
 fn random_chars(charset: &[u8], len: usize) -> String {
     let mut rng = rand::thread_rng();
-    let picked: Vec<u8> = (0..len)
-        .map(|_| charset[rng.gen_range(0..charset.len())])
-        .collect();
-    String::from_utf8(picked).expect("charset is ASCII")
+    // The charset constants are all ASCII, so bytes map straight to chars
+    // without any decoding — this cannot fail.
+    (0..len)
+        .map(|_| charset[rng.gen_range(0..charset.len())] as char)
+        .collect()
 }
 
 fn random_email() -> VarValue {
@@ -138,11 +144,7 @@ fn random_integer(from: i64, to: i64) -> VarValue {
     let (lo, hi) = if from <= to { (from, to) } else { (to, from) };
     let mut rng = rand::thread_rng();
     // Inclusive range on both ends, matching JetBrains `$random.integer(a,b)`.
-    let n = if hi == lo {
-        lo
-    } else {
-        rng.gen_range(lo..=hi)
-    };
+    let n = if hi == lo { lo } else { rng.gen_range(lo..=hi) };
     VarValue::Json(serde_json::Value::from(n))
 }
 

@@ -1,0 +1,41 @@
+# Starter cargo-deny configuration for AI-assisted Rust projects
+# Run: cargo deny check
+
+[advisories]
+version = 2
+yanked = "warn"
+ignore = [
+  # RUSTSEC-2026-0543：chrono 被上游宣布不再维护，且没有补丁版本可升。
+  # 本仓库的直接使用只有 $isoTimestamp 一行（http-core/src/dynamic.rs），
+  # 但 rmcp / schemars 仍在传递依赖 chrono，升级无法消除该通告；
+  # 等上游生态迁移后再删掉这条豁免。
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; transitive via rmcp/schemars, no patch available" },
+]
+
+[licenses]
+version = 2
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  # file-level copyleft：对本应用无传染性（webpki/zip 生态常见）
+  "MPL-2.0",
+  # CDLA-Permissive-2.0：webpki-roots 等根证书数据包用这个数据许可，
+  # 类似公有领域的宽松条款
+  "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "warn"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

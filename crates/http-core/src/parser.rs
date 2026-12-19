@@ -794,10 +794,14 @@ fn split_request_line_tokens(text: &str) -> Vec<String> {
             current.push(ch);
             if ch == '{' && matches!(chars.peek(), Some('{')) {
                 env_depth += 1;
-                current.push(chars.next().unwrap());
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
             } else if ch == '}' && matches!(chars.peek(), Some('}')) {
                 env_depth -= 1;
-                current.push(chars.next().unwrap());
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
                 if env_depth == 0 {
                     in_env = false;
                 }
@@ -814,7 +818,9 @@ fn split_request_line_tokens(text: &str) -> Vec<String> {
             in_env = true;
             env_depth = 1;
             current.push(ch);
-            current.push(chars.next().unwrap());
+            if let Some(next) = chars.next() {
+                current.push(next);
+            }
             continue;
         }
         current.push(ch);
@@ -1055,7 +1061,8 @@ mod tests {
 
     #[test]
     fn handler_inline_vs_file() {
-        let inline = parse_file("GET https://x.test/a\n> {% client.global.set(\"x\", 1); %}\n").unwrap();
+        let inline =
+            parse_file("GET https://x.test/a\n> {% client.global.set(\"x\", 1); %}\n").unwrap();
         assert!(matches!(
             inline.requests[0].response_handler,
             Some(ResponseHandler::Inline { .. })

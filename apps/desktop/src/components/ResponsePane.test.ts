@@ -3,6 +3,7 @@ import { mount } from '@vue/test-utils';
 import { nextTick } from 'vue';
 import { createPinia, setActivePinia } from 'pinia';
 import { useRequestsStore } from '../stores/requests';
+import { keydown } from '../test/dom';
 import ResponsePane from './ResponsePane.vue';
 
 /** happy-dom 未实现 scrollIntoView — 滚动定位逻辑用桩替代 */
@@ -130,6 +131,83 @@ describe('ResponsePane 页签内查找', () => {
     expect(wrapper.find('.find-count').text()).toBe('0/0');
     expect(wrapper.findAll('.search-hit').length).toBe(0);
 
+    wrapper.unmount();
+  });
+});
+
+describe('ResponsePane 页签与状态视图', () => {
+  function mountAttached() {
+    return mount(ResponsePane, { attachTo: document.body });
+  }
+
+  it('空闲态说明如何执行请求，不渲染页签', () => {
+    const wrapper = mountAttached();
+    expect(wrapper.find('.state.idle').text()).toContain('执行请求');
+    expect(wrapper.find('[role="tab"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('执行中显示加载指示', () => {
+    useRequestsStore().startRun({
+      identityKey: '/ws/a.http::A', name: 'A', method: 'GET', target: 'http://x.test/api', filePath: null, source: '',
+    });
+    const wrapper = mountAttached();
+    expect(wrapper.find('.state.loading .spinner').exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it('失败态显示错误信息', () => {
+    const store = useRequestsStore();
+    const { requestId, runId } = store.startRun({
+      identityKey: '/ws/a.http::A', name: 'A', method: 'GET', target: 'http://x.test/api', filePath: null, source: '',
+    });
+    store.finishError(requestId, runId, '连接被拒绝');
+    const wrapper = mountAttached();
+    expect(wrapper.find('.state.error').text()).toContain('连接被拒绝');
+    wrapper.unmount();
+  });
+
+  it('Console / Request 是带选中语义的页签，默认停在 Console', () => {
+    seedDoneRun();
+    const wrapper = mountAttached();
+    expect(wrapper.find('[role="tablist"]').exists()).toBe(true);
+    const tabs = wrapper.findAll('[role="tab"]');
+    expect(tabs.map((t) => t.text().trim())).toEqual(['Console', 'Request']);
+    expect(tabs.map((t) => t.attributes('aria-selected'))).toEqual(['true', 'false']);
+    expect(tabs.map((t) => t.attributes('tabindex'))).toEqual(['0', '-1']);
+    wrapper.unmount();
+  });
+
+  it('← → 在两个页签之间切换并把焦点带过去，Home / End 直达首尾', async () => {
+    seedDoneRun();
+    const wrapper = mountAttached();
+    const consoleTab = wrapper.findAll('[role="tab"]')[0]!.element as HTMLElement;
+    consoleTab.focus();
+
+    const event = keydown(consoleTab, 'ArrowRight');
+    expect(event.defaultPrevented).toBe(true);
+    await nextTick();
+    const requestTab = wrapper.findAll('[role="tab"]')[1]!.element as HTMLElement;
+    expect(document.activeElement).toBe(requestTab);
+    expect(wrapper.findAll('[role="tab"]').map((t) => t.attributes('aria-selected'))).toEqual(['false', 'true']);
+
+    keydown(requestTab, 'Home');
+    await nextTick();
+    expect(document.activeElement).toBe(consoleTab);
+    keydown(consoleTab, 'End');
+    await nextTick();
+    expect(document.activeElement).toBe(requestTab);
+    wrapper.unmount();
+  });
+
+  it('查找栏的三个按钮都有无障碍名称，关闭按钮收起查找栏', async () => {
+    seedDoneRun();
+    const wrapper = mountAttached();
+    await openFind(wrapper);
+    const buttons = wrapper.findAll('.find-bar button');
+    expect(buttons.map((b) => b.attributes('aria-label'))).toEqual(['上一个匹配', '下一个匹配', '关闭查找']);
+    await buttons[2]!.trigger('click');
+    expect(wrapper.find('.find-bar').exists()).toBe(false);
     wrapper.unmount();
   });
 });

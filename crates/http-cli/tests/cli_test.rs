@@ -370,6 +370,8 @@ fn code_eq_success(c: std::process::ExitCode) -> bool {
 }
 
 // `Environment` is referenced just to keep the import explicit — proves
-// the public surface is reachable for downstream integrators.
-#[allow(dead_code)]
-fn _env_type_check(_e: Environment) {}
+// the public surface is reachable for downstream integrators. An anonymous
+// const keeps the type-level reference without triggering dead_code.
+const _: fn(Environment) = |_e: Environment| {
+    let _ = _e;
+};

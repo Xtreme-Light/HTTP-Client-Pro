@@ -174,9 +174,9 @@ impl Dispatcher {
         }
     }
 
-    fn client_for(&self, opts: &SendOptions) -> reqwest::Client {
+    fn client_for(&self, opts: &SendOptions) -> Result<reqwest::Client> {
         if let Some(c) = &self.override_client {
-            return c.clone();
+            return Ok(c.clone());
         }
         let key = ClientKey {
             follow_redirects: opts.follow_redirects,
@@ -185,7 +185,7 @@ impl Dispatcher {
         };
         if let Ok(mut map) = self.clients.lock() {
             if let Some(c) = map.get(&key) {
-                return c.clone();
+                return Ok(c.clone());
             }
             let mut builder = reqwest::Client::builder().redirect(if opts.follow_redirects {
                 reqwest::redirect::Policy::limited(10)
@@ -198,14 +198,12 @@ impl Dispatcher {
             if let Some(ct) = opts.connect_timeout {
                 builder = builder.connect_timeout(ct);
             }
-            let client = builder.build().expect("reqwest client builds");
+            let client = builder.build().map_err(map_reqwest_err)?;
             map.insert(key, client.clone());
-            client
+            Ok(client)
         } else {
             // Poisoned lock: fall back to a one-off client.
-            reqwest::Client::builder()
-                .build()
-                .expect("reqwest client builds")
+            reqwest::Client::builder().build().map_err(map_reqwest_err)
         }
     }
 
@@ -268,7 +266,7 @@ impl Dispatcher {
         opts: &SendOptions,
     ) -> Result<DispatchResponse> {
         let method = method_to_reqwest(&prep.method)?;
-        let client = self.client_for(opts);
+        let client = self.client_for(opts)?;
         let mut builder = client
             .request(method, &prep.url)
             .header(reqwest::header::USER_AGENT, "http-client-pro/0.1")
@@ -496,7 +494,10 @@ fn unique_path(path: &Path) -> PathBuf {
     if !path.exists() {
         return path.to_path_buf();
     }
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("response");
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("response");
     let ext = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let suffix = ext.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -630,10 +631,7 @@ pub fn save_binary_response(resp: &DispatchResponse, dir: &Path) -> Result<PathB
         CoreError::new(
             ErrorKind::Io,
             Span::new(0, 0),
-            format!(
-                "failed to save binary response `{}`: {e}",
-                path.display()
-            ),
+            format!("failed to save binary response `{}`: {e}", path.display()),
         )
     })?;
     Ok(path)
@@ -710,7 +708,13 @@ fn sanitize_file_name(name: &str) -> String {
 fn extension_for_mime(resp: &DispatchResponse) -> &'static str {
     let mime = resp
         .header("content-type")
-        .map(|ct| ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .map(|ct| {
+            ct.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
         .unwrap_or_default();
     match mime.as_str() {
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",

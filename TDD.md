@@ -2,7 +2,7 @@
 
 > 依据：[plan.md](./plan.md)、[spec.md](./spec.md)
 > 原则：每写一行实现，先写一个失败测试；红 → 绿 → 重构。
-> 测试栈：Rust 侧 `cargo test` + `insta` 快照；前端 Vitest + happy-dom。
+> 测试栈：Rust 侧 `cargo test` + `insta` 快照；前端 Vitest + happy-dom，界面规则另加一层真实浏览器（Vitest browser 模式 + 系统 Chrome）。
 
 ## 测试分层
 
@@ -14,6 +14,9 @@
 | 前端单元 | store / composable / 工具函数 | Vitest |
 | 前端组件 | 编辑器、请求/响应面板 | Vitest + @vue/test-utils |
 | 端到端 | Tauri 命令、Web 路由、MCP 工具 | Vitest 集成 + Tauri mock |
+| 前端界面规则 · 静态 | 模板与样式源码（按钮没绑事件、处理函数名写错、字面量颜色…） | Vitest（`src/ui-rules/`，`vue/compiler-sfc` 解析） |
+| 前端界面规则 · 运行时 | 每个已挂载组件的每个按钮、console | Vitest + happy-dom（`*.audit.test.ts`） |
+| 前端界面规则 · 浏览器 | 布局、遮挡、点击目标、键盘焦点、真实引擎 console | Vitest browser 模式 + 系统 Chrome（`*.browser.test.ts`） |
 
 ---
 
@@ -209,17 +212,21 @@
 - [x] 语法高亮快照（Vitest — 8 suites / 51 tests 全绿）
 
 ### P4-2 store
-- [x] environment store 切换环境（dev/staging 默认 + addEnv/setVar/resolve）
+- [x] environment store 切换环境（dev/staging 默认 + addEnv/renameEnv/setVar/renameVar/resolve）
 - [x] request store 解析 `.http` 文本 → blocks（splitRequests + currentBlock getter）
 - [x] response store 接收执行结果（start/ok/fail/reset）
 - [x] history store 持久化（localStorage + serialize/deserialize 可独立测试）
 
 ### P4-3 组件
 - [x] 编辑器组件渲染文本（EditorPane.vue — CodeMirror 6 宿主）
-- [x] Run 按钮触发当前请求执行（RequestToolbar.vue — POST /execute 端到端验证通过）
+- [x] Run 按钮触发当前请求执行（EditorPane 行内 ▶ 按钮，以及请求集合 / 响应面板里的执行按钮；`useRunCurrent.run()`)
+  — MVP 时期的 `RequestToolbar.vue` 是从未被挂载的遗留组件，已删除
 - [x] `Cmd+Enter` 快捷键（CodeMirror keymap.of Mod-Enter → useRunCurrent.run()）
-- [x] 响应面板渲染 status/headers/body（ResponsePane.vue — status chip + headers table + JSON pretty-print）
-- [x] 环境切换器下拉（EnvSwitcher 集成在 RequestToolbar 内）
+- [x] 响应面板渲染 status/headers/body（ResponsePane.vue — Console / Request 两个页签）
+- [x] 应用内对话框取代系统的 alert / confirm / prompt（`useDialogs` + `AppDialogs.vue`，16 处调用全部替换）
+- [x] 环境变量编辑器 — 顶栏右上角「环境变量」按钮打开成一个标签页（`EnvironmentPane.vue`，和「设置」同一种工具页）：
+      页签切换环境，新建 / 重命名 / 删除环境，添加 / 改名 / 改值 / 删除变量。原先没有入口的遗留组件
+      `EnvironmentEditor.vue` 已按界面规范重写并删除（它曾经在例外清单里豁免全部静态规则）
 
 ### P4-4 平台适配
 - [x] `tauri.ts` 调用 `invoke`（动态 import @tauri-apps/api/core + 可注入 mock invoke）
@@ -491,6 +498,185 @@
 
 ---
 
+## 界面审查规则（不依赖 AI）
+
+界面问题——按钮没绑事件或点了没反应、元素重叠、被裁切、点不到、console 报错、键盘焦点丢失——不靠人盯，
+也不靠 AI：四层规则在 `pnpm test`、`pnpm ui:check` 和 CI 里跑。怎么写界面才过得了这些规则，见项目技能
+[`.zcode/skills/ui-ux/SKILL.md`](./.zcode/skills/ui-ux/SKILL.md)。
+
+### 入口
+
+| 命令（在 `apps/desktop` 下） | 跑什么 | 用时 |
+|---|---|---|
+| `pnpm test` | 单元测试 + 界面静态规则 + 运行时审计（712 tests / 50 files） | 约 20 秒 |
+| `pnpm test:ui` | 界面规则 · 真实浏览器（176 tests） | 约 45 秒，需要本机 Chrome |
+| `pnpm ui:check` | 界面规则全套：静态规则 + 运行时审计 + 浏览器 | 约 55 秒 |
+
+CI（`.github/workflows/ci.yml`）在 `pnpm --filter desktop test` 之后跑 `pnpm --filter desktop ui:check`，
+浏览器用 runner 自带的 Google Chrome（不下载 Chromium；可用环境变量 `UI_BROWSER_CHANNEL` 换成 `chromium` / `msedge`）。
+
+### 第一层：静态规则 — `src/ui-rules/`
+
+用 `vue/compiler-sfc` 解析所有 `.vue` / `.css` / `.ts`，不启动应用。16 条规则，每一条都在 `rules.test.ts` 里
+用一段明知有问题的源码验证过「它抓得住」，并对真实源码断言零违规。
+
+| 规则 id | 查什么 |
+|---|---|
+| `button-has-click` | `<button>` 没有绑定 `@click` |
+| `handler-exists` | `@x="expr"` 里的处理函数在 `<script setup>` 里不存在（拼写错误） |
+| `unresolved-component` | 模板里用了没有导入的组件 |
+| `icon-button-name` | 图标按钮没有 `aria-label` / `title` |
+| `clickable-keyboard` | 可点击的非按钮元素不能键盘操作 |
+| `button-shared-class` | 按钮没有用共享类（`.btn` / `.icon-btn` / `.menu-item` / `.link-btn`） |
+| `form-label` | 表单控件没有标签 |
+| `css-color-literal` | 样式里写了字面量颜色（`global.css` 是定义处，不受限） |
+| `css-transition-all` | `transition: all` |
+| `css-z-index-token` | `z-index` 不是 `var(--z-dropdown)` / `var(--z-modal)` |
+| `css-fixed-position` | 组件里写了 `position: fixed`（浮层统一走 `.menu` / `BaseModal`） |
+| `css-focus-outline` | 在 `:focus` / `:focus-visible` 上写 `outline: none` |
+| `css-shared-redefine` | 在组件里改共享类的外观 |
+| `css-undefined-token` | 用了没有定义的 `var(--x)` |
+| `native-dialog` | 调用系统的 `alert` / `confirm` / `prompt` |
+
+### 第二层：运行时审计 — `src/**/*.audit.test.ts`
+
+审计器在 `src/test/audit.ts`。把一个组件挂到 happy-dom，走到某个状态，然后对**每个可用的按钮**：
+记一份快照（DOM、Pinia 状态、localStorage、发出的事件、焦点、观察点）→ 点它 → 再记一份 → 断言至少一样东西变了。
+按钮打开的新弹层（菜单、对话框）里的按钮会递归审计。全程捕获 `console.error` / `console.warn`、`window` 的 `error`、
+`unhandledrejection` 和 Vue 的 `warnHandler` / `errorHandler`，要求一片安静。
+
+11 个审计文件（`TitleBar` / `EditorTabBar` / `WorkspaceSidebar` / `RequestPanel` / `ResponsePane` / `UpdateDialog` /
+`AppDialogs` / `SettingsPane` / `EditorPane` / `EnvironmentPane` / `App`）共 90 个用例，覆盖这些组件的默认、空、有数据、弹层打开等状态；
+审计器自己有 12 条自检（`src/test/audit.test.ts`）。
+
+### 第三层：浏览器规则 — `src/**/*.browser.test.ts`
+
+happy-dom 没有布局引擎，量不了东西。这一层把整个 `App` 挂进真实 Chrome（Vitest browser 模式 + Playwright 驱动系统 Chrome），
+对每个界面状态跑 `src/test/browser/audit.ts` 的 `auditLayout()`：
+
+| 问题类型 | 含义 |
+|---|---|
+| `overlap` | 文字、按钮、原生控件两两之间有交集（超过 1px 且不小于较小面积的 2%） |
+| `clipped` | 可点的元素被视口或 `overflow: hidden` 的容器切掉一块 |
+| `out-of-view` | 菜单、对话框没有完整落在视口里 |
+| `text-clip` | 文字被裁切却没有省略号 |
+| `overflow` | 整页出现横向滚动 |
+| `small-target` | 可点的元素实际可点范围小于 24×24 |
+| `unreachable` | 可点元素的中心点被别的东西挡住；对话框的遮罩没盖住整个窗口 |
+| `console` | 真实引擎里的报错（含页面异常、资源加载失败） |
+
+「看得见的范围」= 祖先裁切之后，再扣掉盖在上面的**钉住的条**（`position: sticky` 的吸顶表头、吸底操作栏）：
+被它盖住的那部分等同于滚出了可视区，滚一下就露出来，不算重叠也不算点不到。这份容忍有底线——条必须给同一滚动区
+至少留出三行高的可见地方，盖得更多的不是条而是一堵墙，照常报。`App.browser.test.ts` 里有一条规则自检守着这两条边界
+（留够地方不报、盖住大半要报、根本不是钉住的板子要报）。
+
+另有一组键盘场景用真实的键盘事件确认：Esc 关闭菜单和对话框并把焦点还给触发元素、Tab 走得到标题栏 / 侧栏 / 目录树 / 标签页、
+对话框开着时焦点出不去、回车能打开对话框和菜单。
+
+覆盖面（`src/App.browser.test.ts`，167 个用例）：深色 / 浅色 × 1200×800 / 800×600 × 标签栏在上 / 左 / 右 ×
+空白 / 打开文件 / 执行过请求（36 种组合）；17 个对话框状态；4 种右键菜单分别贴着窗口四角弹出；设置页 5 个分区；
+环境变量页 8 种状态（空环境、长名称和长值、名称重复、环境很多、没有环境、变量很多、两个对话框）；9 个键盘场景；
+以上在字号调到最大（18px）时再跑一遍主界面、设置页、对话框和环境变量页（写死高度的容器这时最容易装不下随字号变大的控件）。
+
+### 第四层：真实环境点击审计 — `src/App.plain.browser.test.ts`
+
+前两层里的「按钮点了有效果」都跑在替身上：文件系统永远可用、永远成功。于是有一类问题它们天生看不见——
+**按钮依赖的能力在当前环境里根本不存在**。真实出过的事：「工作区」右上的加号（引入文件夹）在浏览器调试模式（`pnpm dev`）下
+点了没反应，因为那里没有文件系统，处理函数开头一句 `if (!fs) return;` 就回来了；用户手点才发现。
+
+这一层像 `pnpm dev` 一样运行：把整个 App 挂进真实 Chrome，**不替换文件系统和更新检查**（它们自己会探测有没有桌面壳），
+只替换需要后端和 Tauri IPC 的最底层，然后对每个可用的按钮真的点一下。环境变量页不依赖文件系统和后端，在这里被整页点到。7 种状态：
+
+| 状态 | 审计什么 |
+|---|---|
+| 首次启动、打开了一个请求示例 | 整页所有按钮，往下追两层（标题栏、示例菜单、设置页、环境变量页、编辑器里的行内运行按钮…） |
+| 示例标签页 / 未命名标签页的右键菜单 | 菜单里的每一项，以及它们点开的东西（「保存」「另存为…」「关闭」…） |
+| 标签栏空白处、目录树空白处的右键菜单 | 「新建标签页」「标签页设置…」「引入文件夹」 |
+| 编辑器里的右键菜单 | 「复制」「复制为 cURL」（复制成功时界面上没有变化，用透传的剪贴板观察点确认） |
+
+规则和第二层相同：点了必须至少有一样东西变化；在弹层里，「只把弹层关掉」不算效果。右键菜单靠点击走不到，所以单独准备「菜单开着」的状态。
+这一层建好之后报出来并已修掉的静默按钮：「引入文件夹」（加号和菜单项）、「另存为…」、「打开文件」（Ctrl+O）、
+五个「保存」入口（两处快捷键处理、标签页右键菜单、「未保存的更改」和「标签页数量已达上限」两个对话框里的「保存」——
+对话框里这两个原本还会把「没保存」当成「保存成功」，接着把标签页关掉）。现在它们在没有桌面壳时会弹出说明，
+保存失败时会弹出原因和下一步（见下面约定的第 16、17 条）。
+
+文件里还有两条**防空转**的断言，和审计本身一样重要：
+
+- **审计器自检**：挂一个明知「绑了处理函数却不生效」的按钮，审计器必须把它报出来。审计器自己失效时，这一条先红。
+- **非空转**：每个状态必须断言「确实审计到了按钮」（限定菜单的状态还必须审计到的全是菜单项）。
+  右键点在注释行上时菜单不会弹，状态就会「一个条目都没查却通过」。
+
+这一层做出来时顺带查出审计器自身两个会让整套检查空转的缺陷（都已修，并各有一条自检守着）：
+
+| 缺陷 | 后果 | 修法与守着它的自检 |
+|---|---|---|
+| 审计器按事件名区分「原生点击事件」和「组件自己发出的事件」，名单里没有真实浏览器点击时带出的遗留事件 `DOMActivate` | 在浏览器里**每个**按钮都被判成「点了有效果」 | 改成按「第一个参数是不是 `Event` 实例」判断，不再维护名单；`App.plain.browser.test.ts` 的审计器自检 |
+| CodeMirror 的样式类名是挂载时按全局计数器生成的（ͼp、ͼq…），快照原样带着它 | 「点击后的界面」和「按 Esc 关掉后的参照」永远不相等，「只把弹层关掉不算效果」这条规则从不触发（happy-dom 里也一样） | 比较快照前抹掉这类类名；`AuditHost.vue` 里带一个每挂一次都变的类名，由 `audit.test.ts` 的弹层用例守着 |
+
+这两个缺陷加上前面说的空转状态，共同点是：**规则失效时测试不会红，只会永远绿**。所以约定第 18 条要求每个审计状态都带上
+「确实审计到了按钮」的断言，审计器的每次改动都要过它自己的自检。
+
+
+### 约定（规则按这些判断，写界面时照着来）
+
+1. `<button>` 必须绑定 `@click`，处理函数必须真实存在；图标按钮必须有 `aria-label`。
+2. 外观用共享控件类（`src/styles/controls.css`），其余样式只用设计令牌（`src/styles/global.css`）：
+   不写字面量颜色、`transition: all`、字面量 `z-index`。
+3. 菜单只走 `useContextMenu()`，对话框只走 `BaseModal`；全局的提示 / 确认 / 输入用 `showAlert` / `showConfirm` / `showPrompt`。
+   组件里不写 `position: fixed`，不用系统的 `alert` / `confirm` / `prompt`。
+4. 对话框里只做「关掉它」这一件事的按钮，只允许是「取消」、查看类的「关闭」「确定」。会做事的按钮必须真的做事——
+   审计会把它和「直接按 Esc 关掉」的结果做比较。破坏性操作用 `.btn-danger` / `danger: true`。
+5. 「现在不能做」用 `:disabled` 表达，不要让按钮可点但没反应。
+6. 「当前选中」用 `aria-selected` / `aria-current` / `aria-checked`（不要用 `aria-pressed`）；
+   审计据此跳过「点当前项本来就不该有反应」。
+7. 点击目标不小于 24×24。视觉上更小的按钮用伪元素把命中区域撑回去。
+8. 固定定位的浮层不会被祖先的 `overflow: hidden` 裁掉，普通元素会：可点的东西不要放在 `overflow: hidden` 容器的边缘。
+9. 菜单项要打开对话框时先收起菜单，否则菜单会留在对话框后面，对话框关掉后焦点也回不到那一行。
+10. 效果不在界面上的按钮（复制到剪贴板、调用后端），在审计里用 `probes` 给出观察点；确实没有效果的按钮登记在 `inert` 里
+    并写明原因（它哪天有了效果，审计会反过来提醒删掉这条登记）；预期中的 `console.error` 用 `expectedOutput` 逐条写明。
+    「只是把弹层关掉」也算正确的按钮（提示框里唯一的「确定」、查看类的「关闭」）用 `dismiss` 登记并写明原因，
+    能用 `when` 限定就限定（`onlyButtonOfDialog`：整个对话框只有这一个按钮）——确认框里的「确定」必须真的做事。
+11. 例外一律写进 `src/test/ui-allowlist.ts`（或元素上的 `data-ui-allow-overlap` / `data-ui-allow-clip` / `data-ui-small-target`），
+    每条带原因。**每条例外都必须仍然挡住某个问题**：静态清单由 `rules.test.ts` 检查，浏览器清单由 `App.browser.test.ts`
+    末尾的过期自检检查。问题修好了要同时删掉例外。
+12. 每条规则都要有自检：新增规则时，先写一段「明知有问题」的源码或夹具，证明它抓得住，再对真实源码跑。
+    整套规则做过十七项变异验证，每一项都被对应的层报了出来。最初的五项：去掉某个按钮的 `@click`、把处理函数名写错、
+    加一个重叠的绝对定位元素、加一句 `console.error`、恢复一处原生 `confirm`。第四层建好后补做的四项：把「引入文件夹」改回
+    静默 `return`（3 个状态报出，含右键菜单里的那一项）、把右键菜单的「保存」改成静默返回（1 个状态报出）、去掉快照里的
+    类名归一化（审计器自检 2 条失败）、改回按事件名计数（浏览器的审计器自检失败）。环境变量入口做好后补做的八项：
+    「添加变量」点了什么都不做（行为测试 2 条 + 审计 2 个状态）、顶栏按钮不绑事件（静态规则 + 审计 + 行为测试）、
+    `App.vue` 不接顶栏发出的事件（App 审计 5 条）、删除变量不确认（行为测试）、去掉页签文字的行高（浏览器规则报文字被裁）、
+    去掉「内容区太矮就不钉住」（浏览器规则在 800×600 + 18px 报重叠）、去掉规则对钉住的条的容忍（3 个场景报重叠）、
+    去掉容忍的底线（规则自检失败）。
+13. 浏览器测试的三个坑：`vi.mock` 必须写在测试文件里（放进单独的模块，浏览器模式下工厂不会执行，被 mock 的模块变成空对象）；
+    `page` / `userEvent` 从 `vitest/browser` 导入，不要从 `@vitest/browser-playwright` 导入（那是给 Node 的入口，在页面里加载会报错）；
+    不要给浏览器用例配失败截图（`screenshotFailures: false`），避免生成二进制产物。
+14. 审计类用例每次点击都重新挂载，比普通用例慢：文件开头写 `vi.setConfig({ testTimeout: 60_000 })`；
+    同一个文件里的审计要顺序跑（它们共用 `document`），报告缓存后给后面的断言复用。
+15. 控件高度（`--control-h-*`）和带 `--font-scale` 的字号会随设置里的字体大小变大。随字号缩放的控件不要放进高度写死的容器，
+    否则字号调到 18px 时会撑出去——外壳容器的高度也要乘缩放（`calc(36px * var(--font-scale, 1))`）。
+    浏览器规则会在字号 18px 下把主界面、设置页和全部对话框再跑一遍。
+16. **用户触发、要用文件系统的操作，一律从 `requireFs(功能名)` 取文件系统**（`src/composables/useFileSystem.ts`）；
+    保存走 `saveWithFeedback()`。不要在界面代码里写 `if (!fs) return;` 或直接调 store 的 `saveTab()`：
+    浏览器调试模式下那是一个点了没反应的按钮，不看返回值时还会把「没保存」当成「保存成功」。
+    界面内部的读取（展开目录、取缓存）不受此限，它们拿不到时本来就该跳过。
+17. **失败要告诉用户。** `catch` 里只 `console.error` 而不弹提示，等于没处理：用户什么也看不到。
+    确实要留给排查用的那条 `console.error` 可以保留，但审计里要用 `expectedOutput` 写明原因（例如「选择框打不开」）。
+18. **审计自己也要被审计。** 每层规则都有「明知有问题」的自检；写新的审计状态时必须同时断言它真的审计到了按钮。
+    「通过」可能只是因为什么都没查到——这一层建立时，右键菜单状态就曾经一个条目都没审计到却全部通过。
+19. **工具页（设置、环境变量）是特殊的标签页**：store 里加一种 `type`，用 `openXxx()` 打开（已开着就切回去），
+    `App.vue` 里按 `isXxxActive` 用 `v-if` 切换面板。工具页不占标签页容量，「关闭全部 / 关闭其它」也不会关掉它
+    （`isToolTab`），会随会话恢复。
+20. **钉住的条（`position: sticky`）要给滚动区留地方**：至少留出三行高的可见范围，否则它会把上面的内容全盖住。
+    滚动区可能很矮时（最小的窗口 + 最大的字号），用容器查询在太矮的时候取消钉住（`.scroll-area { container-type: size }`
+    + `@container (max-height: 15em)`），让它回到列表后面的正常位置。给规则加容忍时同理：每条边界都要有一条自检走到。
+21. **触发元素没了，焦点要有地方去。** 删掉一行、按钮变成禁用，都会让焦点掉到 `<body>`。等界面更新完
+    （`await nextTick()`）把焦点接到下一步要去的地方：添加框、当前页签。
+22. 写测试时的一个坑：`@vue/test-utils` 的 `setValue` 会连 `change` 一起触发，而浏览器里 `change` 要等失焦或回车。
+    测「输入过程中还不提交」（改名草稿、防抖）要只触发 `input`：设 `element.value` 再 `trigger('input')`。
+
+---
+
 ## 测试数据组织
 
 ```
@@ -516,7 +702,22 @@ crates/http-core/
     └── public_smoke_test.rs          # P7-17（全部 #[ignore]）
 
 crates/http-cli/tests/cli_test.rs     # P7-15
-example/                              # 四个 JetBrains 官方 example + fixtures（env/private.env/request-form-data.json/my-utils.js）
+example/                              # 四个 JetBrains 官方 example + fixtures（env/private.env/request-form-data.json/my-utils.js)
+
+apps/desktop/src/
+├── ui-rules/                         # 界面静态规则：engine.ts（16 条）+ rules.test.ts（20 条自检 + 真实源码零违规 + 例外清单不过期）
+├── test/                             # 测试夹具：mount（挂载与等待）/ vfs（内存文件系统，代替三份近似的 fs mock）
+│   │                                 #   / ui-allowlist（界面例外清单）/ events / clipboard / dom
+│   ├── audit.ts                      # 运行时审计器（第二、四层共用）
+│   ├── audit.test.ts                 # 审计器自己的 12 条自检（明知有问题的夹具必须被报出来）
+│   ├── fixtures/                     # 审计与弹层用的宿主组件（AuditHost / MenuHost / ModalHost / SecondModal / EphemeralModalHost）
+│   ├── dialogs.ts                    # 挂 AppDialogs（全局对话框的宿主），供需要它的组件测试使用
+│   └── browser/                      # 浏览器规则：audit.ts（规则本体）/ app.ts（挂整个 App）/ scenarios.ts（界面场景：对话框 / 菜单 / 设置页 / 环境变量页 / 键盘）
+│                                     #   / interact.ts（点击与取元素）/ bridge.ts（场景与 mock 之间的桥）/ output.ts（console 与资源错误）
+├── **/*.test.ts                      # store / composable / 工具函数 / 组件的单元测试
+├── **/*.audit.test.ts                # 运行时审计（11 个文件，90 个用例）
+├── App.browser.test.ts               # 浏览器规则（167 个用例：166 个界面状态 + 1 条规则自检）
+└── App.plain.browser.test.ts         # 真实环境点击审计：不替换文件系统，每个按钮真点一遍（9 个用例，7 种状态）
 ```
 
 > 计划里原本设想为每个 P7 特性单开一个 `*_test.rs`；实施时改为「细粒度特性 → 模块内联单测，跨模块行为 → 既有集成测试文件」，

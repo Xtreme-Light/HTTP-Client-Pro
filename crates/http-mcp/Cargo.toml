@@ -21,7 +21,6 @@ tokio = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-reqwest = { workspace = true }
 rmcp = { workspace = true }
 schemars = { workspace = true }
 anyhow = "1"

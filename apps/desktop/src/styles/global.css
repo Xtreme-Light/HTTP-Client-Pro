@@ -96,6 +96,57 @@
   --syn-tag: #569cd6;
   --syn-attr: #9cdcfe;
 
+  /* 响应面板内查找的命中高亮（普通命中 / 当前命中） */
+  --search-hit: rgba(255, 213, 0, 0.32);
+  --search-hit-current: rgba(255, 138, 0, 0.45);
+
+  /* 主色角色：由 lib/themes.ts 的 applyThemeVars() 按主题从 --accent / --focus 推导后
+     写到根元素上，不随主题单独配置；这里是暗色主题的回退值（与 derivePrimary 一致）。
+     --primary      主色按钮、激活指示、进度条
+     --primary-hover / --primary-fg / --primary-soft   悬停底色 / 主色上的文字 / 主色浅底
+     --link         链接文字；焦点环用同一个值（--ring），保证对比度不低于 4.5:1 */
+  --primary: #4ec9b0;
+  --primary-hover: #63cfb9;
+  --primary-fg: #111111;
+  --primary-soft: rgba(78, 201, 176, 0.15);
+  --link: #3395d6;
+  --ring: #3395d6;
+
+  /* ---------- 设计令牌：与主题无关的尺寸 / 圆角 / 阴影 / 层级 / 动效 ----------
+     组件里不再写字面量，一律引用这些变量（src/ui-rules 会检查） */
+
+  /* 间距刻度（4px 基准） */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
+  /* 圆角：小控件 / 按钮、菜单与输入框 / 卡片与对话框 / 徽标与进度条 */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-full: 999px;
+
+  /* 阴影：贴身一层 + 扩散一层，颜色随主题的 --shadow */
+  --shadow-menu: 0 1px 2px var(--shadow), 0 6px 16px var(--shadow);
+  --shadow-modal: 0 2px 6px var(--shadow), 0 16px 40px var(--shadow);
+
+  /* 层级：右键 / 下拉菜单浮在界面之上，模态对话框压过菜单 */
+  --z-dropdown: 1000;
+  --z-modal: 1100;
+
+  /* 动效：只用于 hover、焦点与状态切换；系统开启「减少动态效果」时在文件末尾统一去掉 */
+  --dur-fast: 100ms;
+  --dur-base: 150ms;
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+
+  /* 控件高度：随字号缩放，字号调大后文字不会溢出按钮与输入框 */
+  --control-h-sm: calc(24px * var(--font-scale, 1));
+  --control-h-md: calc(28px * var(--font-scale, 1));
+  --control-h-lg: calc(32px * var(--font-scale, 1));
+
   /* UI 字体栈（由设置写入，默认 Maple Mono 优先） */
   --font-ui: 'Maple Mono', 'Maple Mono NF', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
 
@@ -122,10 +173,59 @@ html, body {
   background: var(--bg-base);
 }
 
-/* 表单控件默认不继承字体（浏览器初始值为系统字体），
-   显式继承才能让 --font-ui 设置对按钮/输入框/下拉框生效 */
+/* 表单控件默认不继承字体与文字颜色（浏览器初始值为系统字体 / 黑色），
+   显式继承才能让 --font-ui 设置对按钮 / 输入框 / 下拉框生效 */
 button, input, select, textarea {
-  font-family: inherit;
+  font: inherit;
+  color: inherit;
+  letter-spacing: inherit;
+}
+
+button:not(:disabled) {
+  cursor: pointer;
+}
+
+/* ---------- 键盘焦点 ---------- */
+/* 统一 2px 焦点环，向内绘制（offset -2px）：不会被 overflow: hidden 的容器裁掉，
+   紧贴标签栏边缘的小按钮也完整可见。鼠标点击不显示，键盘操作才出现。
+   禁止在组件里对 :focus-visible 写 outline: none（src/ui-rules 会检查）。 */
+:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+
+/* 文本类控件用鼠标聚焦时也要有焦点指示（ :focus-visible 只在键盘操作时匹配下拉框） */
+:where(input:not([type='checkbox'], [type='radio'], [type='range'], [type='hidden']), select, textarea):focus {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+
+/* 勾选框太小，焦点环画在外面 */
+:where(input[type='checkbox'], input[type='radio']):focus-visible {
+  outline-offset: 2px;
+}
+
+/* CodeMirror 自己管理焦点外观（光标即焦点指示） */
+:where(.cm-content):focus-visible {
+  outline: none;
+}
+
+/* 不是操作目标、只是为了让快捷键路由找到焦点位置的可聚焦容器（如响应区 <pre>） */
+.no-focus-ring:focus-visible {
+  outline: none;
+}
+
+/* ---------- 动效降级 ---------- */
+/* 系统开启「减少动态效果」时去掉动画与过渡。转圈加载指示表达的是状态而不是装饰，保留。 */
+@media (prefers-reduced-motion: reduce) {
+  *:not(.spinner),
+  *:not(.spinner)::before,
+  *:not(.spinner)::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 #app {

@@ -90,19 +90,15 @@ impl Line {
     }
 }
 
-pub struct Lexer<'a> {
-    /// Original source, retained for richer diagnostics (e.g. byte offsets).
-    #[allow(dead_code)]
-    src: &'a str,
+pub struct Lexer {
     chars: Vec<char>,
     pos: usize,
     line: usize,
 }
 
-impl<'a> Lexer<'a> {
-    pub fn new(src: &'a str) -> Self {
+impl Lexer {
+    pub fn new(src: &str) -> Self {
         Self {
-            src,
             chars: src.chars().collect(),
             pos: 0,
             line: 0,
@@ -263,7 +259,7 @@ impl<'a> Lexer<'a> {
     }
 }
 
-impl<'a> Iterator for Lexer<'a> {
+impl Iterator for Lexer {
     type Item = Line;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -276,8 +272,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_preserved_for_diagnostics() {
-        let lx = Lexer::new("a\nb");
-        assert_eq!(lx.src, "a\nb");
+    fn lexes_all_lines() {
+        let lines: Vec<Line> = Lexer::new("a\nb").collect();
+        assert_eq!(lines.len(), 2);
     }
 }

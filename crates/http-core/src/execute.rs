@@ -72,7 +72,11 @@ fn encode_uri_component(s: &str) -> String {
             i += 1;
         } else {
             // Non-ASCII: encode the UTF-8 byte sequence.
-            let ch = s[i..].chars().next().expect("valid utf8");
+            // `i` only ever advances past whole chars, so it stays on a
+            // char boundary and the slice always yields a char here.
+            let Some(ch) = s[i..].chars().next() else {
+                break;
+            };
             for bb in ch.to_string().as_bytes() {
                 push_pct(&mut out, *bb);
             }
@@ -123,8 +127,12 @@ pub fn prepare_with(
 
     // URL: substitute, then encode path/query, then resolve origin/asterisk.
     // `@no-auto-encoding` (plan §7.6 G13) sends the path/query verbatim.
-    let no_auto_encode = req.has_tag(&DocTag::NoAutoEncoding);
-    let url = build_url(&req.line.target, env, &headers, no_auto_encode)?;
+    let encoding = if req.has_tag(&DocTag::NoAutoEncoding) {
+        AutoEncoding::Verbatim
+    } else {
+        AutoEncoding::Encode
+    };
+    let url = build_url(&req.line.target, env, &headers, encoding)?;
 
     // A `Host` that carries a scheme (`Host: https://example.com`) selected
     // the scheme above; the header on the wire must be the bare authority.
@@ -206,27 +214,30 @@ impl FileResolver for DiskResolver {
     }
 }
 
+/// `@no-auto-encoding` 元数据（plan §7.6 G13）决定 path/query 要不要百分号编码。
+#[derive(Clone, Copy)]
+enum AutoEncoding {
+    /// 按规范对 path/query 做百分号编码。
+    Encode,
+    /// `@no-auto-encoding`：替换后原样发送，不做百分号编码。
+    Verbatim,
+}
+
 fn build_url(
     target: &RequestTarget,
     env: &Environment,
     headers: &[HeaderField],
-    no_auto_encode: bool,
+    encoding: AutoEncoding,
 ) -> Result<String> {
     // When `@no-auto-encoding` is set, path/query are substituted but sent
     // verbatim (no percent-encoding of non-ASCII / special chars).
-    let enc_path = |s: String| {
-        if no_auto_encode {
-            s
-        } else {
-            encode_path(&s)
-        }
+    let enc_path = |s: String| match encoding {
+        AutoEncoding::Encode => encode_path(&s),
+        AutoEncoding::Verbatim => s,
     };
-    let enc_query = |s: String| {
-        if no_auto_encode {
-            s
-        } else {
-            encode_query(&s)
-        }
+    let enc_query = |s: String| match encoding {
+        AutoEncoding::Encode => encode_query(&s),
+        AutoEncoding::Verbatim => s,
     };
     let host_header = headers
         .iter()
@@ -324,9 +335,9 @@ fn split_authority_scheme(authority: &str, default_scheme: String) -> (String, S
 fn is_scheme(s: &str) -> bool {
     let mut chars = s.chars();
     match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() => chars.all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
-        }),
+        Some(c) if c.is_ascii_alphabetic() => {
+            chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        }
         _ => false,
     }
 }
@@ -530,9 +541,7 @@ fn unescape_separators(s: &str) -> String {
 }
 
 fn find_header_ci<'a>(headers: &'a [HeaderField], name: &str) -> Option<&'a HeaderField> {
-    headers
-        .iter()
-        .find(|h| h.name.eq_ignore_ascii_case(name))
+    headers.iter().find(|h| h.name.eq_ignore_ascii_case(name))
 }
 
 fn build_multipart_body(

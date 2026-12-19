@@ -119,17 +119,19 @@ impl Server {
     /// Bind to an ephemeral localhost port and return the bound address.
     /// Caller is responsible for spawning the server task; tests typically
     /// spawn `tokio::spawn(async move { serve().await })` immediately.
-    pub async fn bind_ephemeral(&self) -> SocketAddr {
+    pub async fn bind_ephemeral(&self) -> std::io::Result<SocketAddr> {
         use tokio::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind ephemeral");
-        let addr = listener.local_addr().expect("local_addr");
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
         let app = self.app.clone();
         tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("axum serve");
+            // A dead accept loop is reported, not panicked: this helper is
+            // also part of the library surface.
+            if let Err(e) = axum::serve(listener, app).await {
+                tracing::error!("ephemeral server failed: {e}");
+            }
         });
-        addr
+        Ok(addr)
     }
 
     /// Bind to a specific address (e.g. `0.0.0.0:8080`) and serve

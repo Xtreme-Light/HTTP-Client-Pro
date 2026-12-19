@@ -30,7 +30,8 @@ export interface EditorTab {
   name: string;
   content: string;
   isDirty: boolean;
-  type: 'file' | 'settings' | 'example';
+  /** file：磁盘文件 / 未命名标签页；settings、environment：工具页（各只有一个）；example：只读示例 */
+  type: 'file' | 'settings' | 'environment' | 'example';
   /** 打开时间（毫秒时间戳）— 超出最大标签数时按此淘汰最早打开的已保存标签 */
   openedAt: number;
   /** 最近修改时间（毫秒时间戳）— 全部未保存时按此挑选淘汰候选 */
@@ -47,8 +48,14 @@ const STORAGE_KEY = 'http-client-pro:workspaces';
 const CURRENT_FILE_KEY = 'http-client-pro:current-file';
 const SESSION_KEY = 'http-client-pro:session';
 const SETTINGS_TAB_PATH = '__settings__';
+const ENVIRONMENT_TAB_PATH = '__environment__';
 /** 未保存的临时标签页路径格式 */
 const UNTITLED_RE = /^untitled-\d+$/;
+
+/** 工具页标签（设置、环境变量）：不占标签页容量，「关闭全部 / 关闭其它」也不会关掉它们 */
+export function isToolTab(tab: Pick<EditorTab, 'type'>): boolean {
+  return tab.type === 'settings' || tab.type === 'environment';
+}
 
 /** 是否为未命名临时标签页路径 */
 export function isUntitledPath(path: string): boolean {
@@ -94,6 +101,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const isDirty = computed(() => activeTab.value?.isDirty ?? false);
   const canSave = computed(() => activeTab.value?.type === 'file');
   const isSettingsActive = computed(() => activeTab.value?.type === 'settings');
+  const isEnvironmentActive = computed(() => activeTab.value?.type === 'environment');
 
   function load() {
     try {
@@ -295,6 +303,22 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     activeTabPath.value = SETTINGS_TAB_PATH;
   }
 
+  /** 打开环境变量标签页（若已存在则激活，不可重复打开） */
+  function openEnvironment() {
+    if (!tabs.value.some((t) => t.path === ENVIRONMENT_TAB_PATH)) {
+      tabs.value.push({
+        path: ENVIRONMENT_TAB_PATH,
+        name: '环境变量',
+        content: '',
+        isDirty: false,
+        type: 'environment',
+        openedAt: Date.now(),
+        modifiedAt: Date.now(),
+      });
+    }
+    activeTabPath.value = ENVIRONMENT_TAB_PATH;
+  }
+
   /** 打开内置请求示例标签页（只读，若已存在则激活，不参与会话持久化） */
   function openExample(id: string) {
     const example = getExample(id);
@@ -448,8 +472,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   function saveSession() {
     try {
       localStorage.setItem(SESSION_KEY, JSON.stringify({
-        // 只读示例标签页不持久化（重开成本为零，且避免过期内容残留）
-        tabs: tabs.value.filter((t) => t.type !== 'example'),
+      // 只读示例标签页不持久化（重开成本为零，且避免过期内容残留）；工具页和文件一样恢复
+      tabs: tabs.value.filter((t) => t.type !== 'example'),
         activeTabPath: activeTabPath.value,
       }));
     } catch { /* */ }
@@ -468,7 +492,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (!parsed || !Array.isArray(parsed.tabs)) return false;
       const restored = (parsed.tabs as EditorTab[]).filter(
         (t) => t && typeof t.path === 'string' && typeof t.content === 'string'
-          && (t.type === 'file' || t.type === 'settings'),
+          && (t.type === 'file' || isToolTab(t)),
       );
       if (restored.length === 0) return false;
 
@@ -507,10 +531,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   return {
     roots, tabs, activeTabPath, fsRevision, activeTab, pendingEviction,
-    currentFilePath, currentFileName, isDirty, canSave, isSettingsActive,
+    currentFilePath, currentFileName, isDirty, canSave, isSettingsActive, isEnvironmentActive,
     load, persist, addRoot, removeRoot, notifyFsChange,
     openFile, closeTab, switchTab, updateActiveContent,
-    markDirty, markClean, markTabClean, getTab, openSettings, openExample,
+    markDirty, markClean, markTabClean, getTab, openSettings, openEnvironment, openExample,
     createUntitledTab, saveTab, resolveEviction,
     syncRenamedPath, forgetDeletedPath,
     saveSession, restoreSession,

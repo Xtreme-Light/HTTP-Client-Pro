@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
-import { useWorkspaceStore, isUntitledPath } from './workspace';
+import { useWorkspaceStore, isToolTab, isUntitledPath } from './workspace';
 import { useRequestStore } from './request';
 import { useRequestsStore } from './requests';
 import { useSettingsStore } from './settings';
@@ -507,5 +507,59 @@ describe('workspace store delete sync (sidebar 删除)', () => {
     ws.forgetDeletedPath('/ws/a.http');
 
     expect(useRequestsStore().entries[0]).toMatchObject({ filePath: '/ws/a.http' });
+  });
+});
+
+describe('workspace store environment tab', () => {
+  it('openEnvironment opens a single tool tab and brings it back when asked again', async () => {
+    const ws = useWorkspaceStore();
+    await ws.openFile('/ws/a.http', 'a.http', '### a');
+
+    ws.openEnvironment();
+
+    expect(ws.getTab('__environment__')).toMatchObject({ name: '环境变量', type: 'environment', isDirty: false });
+    expect(ws.isEnvironmentActive).toBe(true);
+    expect(ws.isSettingsActive).toBe(false);
+    // 工具页上没有可保存的东西：Ctrl+S 不该去保存上一个文件
+    expect(ws.canSave).toBe(false);
+
+    ws.switchTab('/ws/a.http');
+    expect(ws.isEnvironmentActive).toBe(false);
+    ws.openEnvironment();
+    expect(ws.tabs.filter((t) => t.type === 'environment')).toHaveLength(1);
+    expect(ws.activeTabPath).toBe('__environment__');
+  });
+
+  it('the environment tab does not use up tab capacity', async () => {
+    useSettingsStore().maxTabs = 2;
+    const ws = useWorkspaceStore();
+    ws.openEnvironment();
+    await ws.openFile('/ws/a.http', 'a.http', '### a');
+    await ws.openFile('/ws/b.http', 'b.http', '### b');
+
+    expect(ws.pendingEviction).toBeNull();
+    expect(ws.getTab('__environment__')).toBeDefined();
+  });
+
+  it('the environment tab is saved with the session and restored after a restart', async () => {
+    const ws = useWorkspaceStore();
+    await ws.openFile('/ws/a.http', 'a.http', '### a');
+    ws.openEnvironment();
+    ws.saveSession();
+
+    // 新的 Pinia 实例 = 重启之后
+    setActivePinia(createPinia());
+    const fresh = useWorkspaceStore();
+
+    expect(fresh.restoreSession()).toBe(true);
+    expect(fresh.getTab('__environment__')).toMatchObject({ type: 'environment', name: '环境变量' });
+    expect(fresh.isEnvironmentActive).toBe(true);
+  });
+
+  it('isToolTab: settings and environment are tool tabs; files and examples are not', () => {
+    expect(isToolTab({ type: 'settings' })).toBe(true);
+    expect(isToolTab({ type: 'environment' })).toBe(true);
+    expect(isToolTab({ type: 'file' })).toBe(false);
+    expect(isToolTab({ type: 'example' })).toBe(false);
   });
 });

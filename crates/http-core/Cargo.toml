@@ -1,3 +1,9 @@
+[package.metadata.cargo-machete]
+# md-5 is an optional dep enabled by the js-handler feature (used in
+# handler.rs crypto helpers). cargo-machete only sees the default feature
+# set, so it wrongly reports it as unused.
+ignored = ["md-5"]
+
 [package]
 name = "http-core"
 version.workspace = true

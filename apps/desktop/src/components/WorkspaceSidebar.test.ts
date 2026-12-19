@@ -2,92 +2,29 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mount, flushPromises } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { useWorkspaceStore } from '../stores/workspace';
+import { buttonByText } from '../test/dom';
+import { clickDialogButton, currentModal, mountDialogHost, unmountDialogHost } from '../test/dialogs';
+import { currentDialog } from '../composables/useDialogs';
 
-/** 内存虚拟文件系统 — 模拟 Tauri 侧的 read_dir / read_file / write_file */
-const vfs = vi.hoisted(() => ({
-  files: new Map<string, string>(),
-  /** 目录路径集合 — listDir 把直接子目录作为 isDir 条目返回 */
-  dirs: new Set<string>(),
-  /** 可选的时间戳元数据，用于验证按创建/修改时间排序 */
-  meta: new Map<string, { createdAt?: number; modifiedAt?: number }>(),
-}));
-
-const parentOf = (p: string): string => p.substring(0, p.lastIndexOf('/'));
-
-vi.mock('../lib/backend/fs', () => ({
-  getFs: () => ({
-    async listDir(path: string) {
-      const items: {
-        name: string; path: string; isDir: boolean; createdAt?: number; modifiedAt?: number;
-      }[] = [];
-      for (const p of vfs.files.keys()) {
-        if (parentOf(p) === path) {
-          const meta = vfs.meta.get(p);
-          items.push({
-            name: p.slice(p.lastIndexOf('/') + 1),
-            path: p,
-            isDir: false,
-            createdAt: meta?.createdAt,
-            modifiedAt: meta?.modifiedAt,
-          });
-        }
-      }
-      for (const d of vfs.dirs) {
-        if (parentOf(d) === path) {
-          items.push({ name: d.slice(d.lastIndexOf('/') + 1), path: d, isDir: true });
-        }
-      }
-      return items;
-    },
-    async readFile(path: string) {
-      const c = vfs.files.get(path);
-      if (c === undefined) throw new Error(`Failed to read file: ${path}`);
-      return c;
-    },
-    async writeFile(path: string, content: string) { vfs.files.set(path, content); },
-    async createFile(path: string) { vfs.files.set(path, ''); },
-    async createDir() { /* noop */ },
-    /** 与后端 rename_path 一致：目标已存在时拒绝，绝不覆盖 */
-    async renamePath(oldPath: string, newPath: string) {
-      if (vfs.files.has(newPath) || vfs.dirs.has(newPath)) {
-        throw new Error(`Target already exists: ${newPath}`);
-      }
-      if (vfs.files.has(oldPath)) {
-        vfs.files.set(newPath, vfs.files.get(oldPath)!);
-        vfs.files.delete(oldPath);
-        return;
-      }
-      if (!vfs.dirs.has(oldPath)) throw new Error(`Failed to rename: ${oldPath}`);
-      // 目录改名：其下的文件与子目录一并搬走
-      for (const p of [...vfs.files.keys()]) {
-        if (p.startsWith(`${oldPath}/`)) {
-          vfs.files.set(newPath + p.slice(oldPath.length), vfs.files.get(p)!);
-          vfs.files.delete(p);
-        }
-      }
-      for (const d of [...vfs.dirs]) {
-        if (d.startsWith(`${oldPath}/`)) {
-          vfs.dirs.add(newPath + d.slice(oldPath.length));
-          vfs.dirs.delete(d);
-        }
-      }
-      vfs.dirs.delete(oldPath);
-      vfs.dirs.add(newPath);
-    },
-    async deleteFile(path: string) { vfs.files.delete(path); },
-    async getDefaultWorkspace() { return '/ws'; },
-    async pickDirectory() { return null; },
-    async pickFile() { return null; },
-  }),
-}));
+vi.mock('../lib/backend/fs', async () => {
+  const { vfs } = await import('../test/vfs');
+  return { getFs: () => vfs.fs };
+});
 
 import WorkspaceSidebar from './WorkspaceSidebar.vue';
+import { resetVfs, vfs } from '../test/vfs';
 
 /** 展开第一个（默认）根目录 */
 async function expandDefaultRoot(wrapper: ReturnType<typeof mount>) {
-  await wrapper.find('.root-node .toggle').trigger('click');
+  await wrapper.find('.root-node').trigger('click');
   await flushPromises();
 }
+
+const rootExpanded = (wrapper: ReturnType<typeof mount>) =>
+  wrapper.find('.root-node').attributes('aria-expanded');
+
+/** 重命名对话框里的「重命名」按钮（与右键菜单的同名菜单项区分开） */
+const renameButton = (wrapper: ReturnType<typeof mount>) => buttonByText(wrapper.find('.modal'), '重命名');
 
 /** 当前渲染出来的文件顺序（不含根目录行） */
 function renderedNames(wrapper: ReturnType<typeof mount>): string[] {
@@ -97,13 +34,12 @@ function renderedNames(wrapper: ReturnType<typeof mount>): string[] {
 beforeEach(() => {
   setActivePinia(createPinia());
   localStorage.clear();
-  vfs.files.clear();
-  vfs.dirs.clear();
-  vfs.meta.clear();
+  resetVfs();
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  unmountDialogHost();
 });
 
 describe('WorkspaceSidebar tree freshness', () => {
@@ -126,20 +62,20 @@ describe('WorkspaceSidebar tree freshness', () => {
     await wrapper.find('.root-node').trigger('click');
     await flushPromises();
     expect(wrapper.text()).toContain('a.http');
-    expect(wrapper.find('.root-node .toggle').text()).toBe('▼');
+    expect(rootExpanded(wrapper)).toBe('true');
 
     // 再次点击收起
     await wrapper.find('.root-node').trigger('click');
     await flushPromises();
     expect(wrapper.text()).not.toContain('a.http');
-    expect(wrapper.find('.root-node .toggle').text()).toBe('▶');
+    expect(rootExpanded(wrapper)).toBe('false');
   });
 
   it('refreshes an already expanded dir on fs change notification', async () => {
     const wrapper = mount(WorkspaceSidebar);
     await flushPromises();
     await expandDefaultRoot(wrapper);
-    expect(wrapper.text()).toContain('(empty)');
+    expect(wrapper.text()).toContain('（空）');
 
     // 保存「另存为」出来的新文件后通知工作区树
     vfs.files.set('/ws/saved.http', '### saved');
@@ -224,7 +160,7 @@ async function pickMenuItem(wrapper: ReturnType<typeof mount>, name: string, lab
     .find((n) => n.findAll('.name')[0]?.text() === name);
   if (!node) throw new Error(`tree node not found: ${name}`);
   await node.trigger('contextmenu', { clientX: 10, clientY: 10 });
-  const item = wrapper.findAll('.context-menu .menu-item').find((b) => b.text() === label);
+  const item = wrapper.findAll('.menu .menu-item').find((b) => b.text() === label);
   if (!item) throw new Error(`menu item not found: ${label}`);
   await item.trigger('click');
   await flushPromises();
@@ -234,7 +170,7 @@ async function pickMenuItem(wrapper: ReturnType<typeof mount>, name: string, lab
 async function renameViaMenu(wrapper: ReturnType<typeof mount>, name: string, newName: string) {
   await pickMenuItem(wrapper, name, '重命名');
   await wrapper.find('.modal input').setValue(newName);
-  await wrapper.find('.modal .primary').trigger('click');
+  await renameButton(wrapper).trigger('click');
   await flushPromises();
 }
 
@@ -310,8 +246,6 @@ describe('WorkspaceSidebar rename', () => {
   it('refuses to rename onto an existing file instead of overwriting it', async () => {
     vfs.files.set('/ws/a.http', '### a');
     vfs.files.set('/ws/b.http', '### keep me');
-    const alert = vi.fn();
-    vi.stubGlobal('alert', alert);
     const ws = useWorkspaceStore();
     await ws.openFile('/ws/a.http', 'a.http', '### a');
     const wrapper = mount(WorkspaceSidebar);
@@ -320,7 +254,8 @@ describe('WorkspaceSidebar rename', () => {
 
     await renameViaMenu(wrapper, 'a.http', 'b.http');
 
-    expect(alert).toHaveBeenCalledWith('重命名失败：b.http 已存在');
+    // 错误写在对话框里（不弹系统对话框），说明原因和下一步
+    expect(wrapper.find('.modal .field-error').text()).toBe('「b.http」已存在，请换一个名称。');
     expect(vfs.files.get('/ws/a.http')).toBe('### a');
     expect(vfs.files.get('/ws/b.http')).toBe('### keep me');
     // 标签页没动；对话框留着让用户换个名字
@@ -330,15 +265,13 @@ describe('WorkspaceSidebar rename', () => {
 
   it('rejects names containing path separators', async () => {
     vfs.files.set('/ws/a.http', '### a');
-    const alert = vi.fn();
-    vi.stubGlobal('alert', alert);
     const wrapper = mount(WorkspaceSidebar);
     await flushPromises();
     await expandDefaultRoot(wrapper);
 
     await renameViaMenu(wrapper, 'a.http', '../a.http');
 
-    expect(alert).toHaveBeenCalledWith('重命名失败：名称不能包含路径分隔符');
+    expect(wrapper.find('.modal .field-error').text()).toContain('名称不能包含路径分隔符');
     expect([...vfs.files.keys()]).toEqual(['/ws/a.http']);
   });
 
@@ -348,14 +281,14 @@ describe('WorkspaceSidebar rename', () => {
     const wrapper = mount(WorkspaceSidebar);
     await flushPromises();
     await wrapper.find('.root-node').trigger('contextmenu', { clientX: 10, clientY: 10 });
-    await wrapper.findAll('.context-menu .menu-item').find((b) => b.text() === '重命名')!.trigger('click');
+    await wrapper.findAll('.menu .menu-item').find((b) => b.text() === '重命名')!.trigger('click');
 
     // 别名 Default 不能当目录名用 — 否则一回车就把 ~/.http-client-pro 改名成 ~/Default
     const input = wrapper.find('.modal input').element as HTMLInputElement;
     expect(input.value).toBe('ws');
 
     await wrapper.find('.modal input').setValue('ws2');
-    await wrapper.find('.modal .primary').trigger('click');
+    await renameButton(wrapper).trigger('click');
     await flushPromises();
 
     // 根目录跟着走，别名保留（侧栏行显示的仍是 Default）
@@ -367,33 +300,77 @@ describe('WorkspaceSidebar rename', () => {
 describe('WorkspaceSidebar delete', () => {
   it('closes the clean tab of a deleted file and drops it from the tree', async () => {
     vfs.files.set('/ws/a.http', '### a');
-    vi.stubGlobal('confirm', vi.fn(() => true));
     const ws = useWorkspaceStore();
     await ws.openFile('/ws/a.http', 'a.http', '### a');
     const wrapper = mount(WorkspaceSidebar);
     await flushPromises();
+    await mountDialogHost();
     await expandDefaultRoot(wrapper);
     expect(wrapper.text()).toContain('a.http');
 
     await pickMenuItem(wrapper, 'a.http', '删除');
+    // 删除是破坏性操作：先在应用内确认，确认按钮用危险色
+    const modal = await currentModal();
+    expect(modal.attributes('role')).toBe('dialog');
+    expect(modal.text()).toContain('将删除该文件');
+    expect(currentDialog.value).toMatchObject({ kind: 'confirm', danger: true, confirmText: '删除' });
+    expect(vfs.files.has('/ws/a.http')).toBe(true);
+    await clickDialogButton('删除');
 
     expect(vfs.files.has('/ws/a.http')).toBe(false);
     expect(ws.tabs).toHaveLength(0);
     expect(wrapper.text()).not.toContain('a.http');
   });
 
+  it('keeps the file when the delete confirmation is cancelled', async () => {
+    vfs.files.set('/ws/a.http', '### a');
+    const wrapper = mount(WorkspaceSidebar);
+    await flushPromises();
+    await mountDialogHost();
+    await expandDefaultRoot(wrapper);
+
+    await pickMenuItem(wrapper, 'a.http', '删除');
+    await clickDialogButton('取消');
+
+    expect(vfs.files.has('/ws/a.http')).toBe(true);
+    expect(currentDialog.value).toBeNull();
+    expect(wrapper.find('.menu').exists()).toBe(false);
+  });
+
+  it('reports a failed delete in an in-app dialog instead of alert()', async () => {
+    vfs.files.set('/ws/a.http', '### a');
+    const alert = vi.fn();
+    vi.stubGlobal('alert', alert);
+    const wrapper = mount(WorkspaceSidebar);
+    await flushPromises();
+    await mountDialogHost();
+    await expandDefaultRoot(wrapper);
+
+    vfs.failDelete = true;
+    await pickMenuItem(wrapper, 'a.http', '删除');
+    await clickDialogButton('删除');
+
+    expect(alert).not.toHaveBeenCalled();
+    const modal = await currentModal();
+    expect(modal.find('.modal-title').text()).toBe('删除失败');
+    expect(modal.text()).toContain('permission denied');
+    expect(modal.text()).toContain('请确认该条目仍然存在');
+    expect(vfs.files.has('/ws/a.http')).toBe(true);
+  });
+
   it('keeps a tab with unsaved edits when its file is deleted', async () => {
     vfs.files.set('/ws/a.http', '### a');
-    vi.stubGlobal('confirm', vi.fn(() => true));
     const ws = useWorkspaceStore();
     await ws.openFile('/ws/a.http', 'a.http', '### a');
     ws.updateActiveContent('### unsaved');
     ws.markDirty();
     const wrapper = mount(WorkspaceSidebar);
     await flushPromises();
+    await mountDialogHost();
     await expandDefaultRoot(wrapper);
 
     await pickMenuItem(wrapper, 'a.http', '删除');
+    await clickDialogButton('删除');
 
     expect(vfs.files.has('/ws/a.http')).toBe(false);
     // 未保存的编辑只在内存里 — 标签页留着，保存时文件会被重新创建

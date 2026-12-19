@@ -57,6 +57,8 @@ export async function getAppVersion(): Promise<string> {
 
 /** 按下载源检查更新；无可用更新时返回 null */
 export async function checkUpdate(source: UpdateSource): Promise<UpdateInfo | null> {
+  // 浏览器调试模式里没有 Tauri IPC；不拦的话调用方只会看到 "reading 'invoke'" 这种内部报错
+  if (!isTauri()) throw new Error('检查更新需要在桌面应用里进行，浏览器调试模式下不可用');
   return invoke<UpdateInfo | null>('check_update', { source });
 }
 

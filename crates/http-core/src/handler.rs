@@ -339,7 +339,11 @@ fn read_script(path: &str) -> Result<String> {
 }
 
 fn handler_err(prefix: &str, e: rquickjs::Error) -> CoreError {
-    CoreError::new(ErrorKind::Handler, Span::new(0, 0), format!("{prefix}: {e}"))
+    CoreError::new(
+        ErrorKind::Handler,
+        Span::new(0, 0),
+        format!("{prefix}: {e}"),
+    )
 }
 
 fn diag(message: impl Into<String>) -> Diagnostic {
@@ -658,9 +662,10 @@ fn build_native(ctx: &Ctx, state: Arc<Mutex<HandlerState>>, run_data: Rc<RunData
         ctx,
         &native,
         "hash",
-        Function::new(ctx.clone(), |algo: String, text: String| -> Option<String> {
-            hash_hex(&algo, text.as_bytes())
-        })
+        Function::new(
+            ctx.clone(),
+            |algo: String, text: String| -> Option<String> { hash_hex(&algo, text.as_bytes()) },
+        )
         .map_err(|e| handler_err("hash", e))?,
     )?;
 
@@ -750,7 +755,12 @@ fn build_request_info(ctx: &Ctx, request: &RequestInfo) -> Result<()> {
     let headers = Object::new(ctx.clone()).map_err(|e| handler_err("requestInfo headers", e))?;
     for (name, value) in &request.headers {
         // First occurrence wins, mirroring a single-valued header view.
-        if headers.get::<_, Option<String>>(name.as_str()).ok().flatten().is_none() {
+        if headers
+            .get::<_, Option<String>>(name.as_str())
+            .ok()
+            .flatten()
+            .is_none()
+        {
             headers
                 .set(name.as_str(), value.clone())
                 .map_err(|e| handler_err("requestInfo header set", e))?;
@@ -1003,21 +1013,19 @@ fn collect_imports(script: &str, base_dir: Option<&Path>) -> Imports {
     let mut keep = String::with_capacity(script.len());
     for line in script.lines() {
         match import_specifier(line) {
-            Some(spec) => {
-                match resolve_module(spec, base_dir) {
-                    Some((path, source)) => {
-                        if !imports.modules.iter().any(|(p, _)| *p == path) {
-                            imports.modules.push((path, source));
-                        }
+            Some(spec) => match resolve_module(spec, base_dir) {
+                Some((path, source)) => {
+                    if !imports.modules.iter().any(|(p, _)| *p == path) {
+                        imports.modules.push((path, source));
                     }
-                    None => imports.diagnostics.push(diag(format!(
-                        "cannot resolve import `{spec}` (base dir: {})",
-                        base_dir
-                            .map(|b| b.display().to_string())
-                            .unwrap_or_else(|| ".".into())
-                    ))),
                 }
-            }
+                None => imports.diagnostics.push(diag(format!(
+                    "cannot resolve import `{spec}` (base dir: {})",
+                    base_dir
+                        .map(|b| b.display().to_string())
+                        .unwrap_or_else(|| ".".into())
+                ))),
+            },
             None => {
                 keep.push_str(line);
                 keep.push('\n');
@@ -1379,8 +1387,14 @@ mod tests {
             import_specifier(r#"    import { a, b } from './mod.js'"#),
             Some("./mod.js")
         );
-        assert_eq!(import_specifier(r#"import "./side-effect";"#), Some("./side-effect"));
-        assert_eq!(import_specifier("import defaultName from \"m\";"), Some("m"));
+        assert_eq!(
+            import_specifier(r#"import "./side-effect";"#),
+            Some("./side-effect")
+        );
+        assert_eq!(
+            import_specifier("import defaultName from \"m\";"),
+            Some("m")
+        );
         assert_eq!(import_specifier("client.global.set(\"import\", 1)"), None);
         assert_eq!(import_specifier("importantStuff();"), None);
     }

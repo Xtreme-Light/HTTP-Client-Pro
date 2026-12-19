@@ -200,10 +200,7 @@ async fn smoke_get_example() {
         context(&report)
     );
     assert!(report.ok(), "{}", context(&report));
-    assert!(tmp
-        .path()
-        .join(".http-history/my-response.json")
-        .exists());
+    assert!(tmp.path().join(".http-history/my-response.json").exists());
     assert!(tmp
         .path()
         .join(".http-history/my-forced-response.json")

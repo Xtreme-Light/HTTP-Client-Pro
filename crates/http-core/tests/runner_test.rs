@@ -171,7 +171,10 @@ GET <BASE>/ok
         .message
         .clone()
         .unwrap_or_default();
-    assert!(message.contains("not 200"), "assertion text kept: {message}");
+    assert!(
+        message.contains("not 200"),
+        "assertion text kept: {message}"
+    );
     later.assert_hits(1);
 }
 
@@ -419,11 +422,15 @@ async fn output_redirects_are_written_for_each_request() {
     let server = MockServer::start();
     server.mock(|when, then| {
         when.method(Method::GET).path("/first");
-        then.status(200).header("Content-Type", "application/json").body("{\"n\":1}");
+        then.status(200)
+            .header("Content-Type", "application/json")
+            .body("{\"n\":1}");
     });
     server.mock(|when, then| {
         when.method(Method::GET).path("/second");
-        then.status(200).header("Content-Type", "application/json").body("{\"n\":2}");
+        then.status(200)
+            .header("Content-Type", "application/json")
+            .body("{\"n\":2}");
     });
     let tmp = tempfile::tempdir().unwrap();
     // Pre-existing target: `>>!` must overwrite it.

@@ -11,17 +11,18 @@ import {
   type FileSortField,
   type FileSortOrder,
 } from '../lib/fileSort';
+import { useContextMenu, type MenuAnchor } from '../composables/useContextMenu';
+import { showAlert, showConfirm } from '../composables/useDialogs';
+import { requireFs } from '../composables/useFileSystem';
+import BaseModal from './BaseModal.vue';
 import FileTreeNode from './FileTreeNode.vue';
+import TreeNodeRow from './TreeNodeRow.vue';
 
 const workspaceStore = useWorkspaceStore();
 const fs = getFs();
 
 /** 展开的目录路径集合 */
 const expandedDirs = ref<Set<string>>(new Set());
-/** 条目右键菜单状态 */
-const contextMenu = ref<{ x: number; y: number; path: string; name: string; isDir: boolean } | null>(null);
-/** 空白区域右键菜单状态 */
-const blankMenu = ref<{ x: number; y: number; rootPath: string | null } | null>(null);
 /** 目录树容器（空白区域右键时定位所属根目录） */
 const treeEl = ref<HTMLElement>();
 /** 目录内容缓存 */
@@ -44,8 +45,12 @@ const renameOldPath = ref('');
 const renameNewName = ref('');
 /** 重命名目标是否为目录 — 目录不参与扩展名补全 */
 const renameIsDir = ref(false);
+/** 对话框里的错误提示（名称不合法 / 文件系统报错）；对话框保持打开，用户可以改名重试 */
+const dialogError = ref('');
 
 const roots = computed(() => workspaceStore.roots);
+
+const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** 根目录在磁盘上的目录名 — 根的显示名可能是别名（如 Default），重命名时要拿真实目录名 */
 function rootDirName(root: WorkspaceRoot): string {
@@ -124,27 +129,41 @@ async function onFileClick(entry: FileEntry) {
   }
 }
 
-function onContextMenu(e: MouseEvent, entry: FileEntry) {
-  e.preventDefault();
-  e.stopPropagation();
-  contextMenu.value = {
-    x: e.clientX,
-    y: e.clientY,
-    path: entry.path,
-    name: entry.name,
-    isDir: entry.isDir,
-  };
+/* ================= 右键菜单 ================= */
+
+interface EntryMenuData { path: string; name: string; isDir: boolean }
+interface BlankMenuData { rootPath: string | null }
+
+const {
+  isOpen: entryMenuOpen,
+  data: entryMenuData,
+  menuEl: entryMenuEl,
+  menuBind: entryMenuBind,
+  open: openEntryMenu,
+  close: closeEntryMenu,
+} = useContextMenu<EntryMenuData>();
+
+const {
+  isOpen: blankMenuOpen,
+  data: blankMenuData,
+  menuEl: blankMenuEl,
+  menuBind: blankMenuBind,
+  open: openBlankMenu,
+  close: closeBlankMenu,
+} = useContextMenu<BlankMenuData>();
+
+function closeContextMenus() {
+  closeEntryMenu();
+  closeBlankMenu();
 }
 
-/** 文件树条目右键（来自 FileTreeNode 的 emit） */
-function onEntryContextMenu(entry: FileEntry, e: MouseEvent) {
-  contextMenu.value = {
-    x: e.clientX,
-    y: e.clientY,
-    path: entry.path,
-    name: entry.name,
-    isDir: entry.isDir,
-  };
+/** 条目右键：鼠标落在鼠标处；键盘（菜单键 / Shift+F10）挂在该行下方并把焦点移进菜单 */
+function onEntryContextMenu(
+  entry: { path: string; name: string; isDir: boolean },
+  anchor: MenuAnchor,
+  keyboard: boolean,
+) {
+  void openEntryMenu(anchor, { path: entry.path, name: entry.name, isDir: entry.isDir }, { focus: keyboard });
 }
 
 /** 空白区域右键 — 根据点击位置定位所属根目录，否则取第一个根目录 */
@@ -162,7 +181,7 @@ function onBlankContextMenu(e: MouseEvent) {
     }
   }
   rootPath ??= workspaceStore.roots[0]?.path ?? null;
-  blankMenu.value = { x: e.clientX, y: e.clientY, rootPath };
+  void openBlankMenu({ kind: 'point', x: e.clientX, y: e.clientY }, { rootPath });
 }
 
 async function openFile(entry: FileEntry) {
@@ -172,11 +191,15 @@ async function openFile(entry: FileEntry) {
     await workspaceStore.openFile(entry.path, entry.name, content);
   } catch (e) {
     console.error('Failed to read file:', e);
-    alert(`Failed to read file: ${e instanceof Error ? e.message : String(e)}`);
+    void showAlert(`无法读取「${entry.name}」：${messageOf(e)}`, {
+      title: '无法打开文件',
+      hint: '请确认文件仍然存在且有读取权限，然后重新打开。',
+    });
   }
 }
 
 async function importDirectory() {
+  const fs = requireFs('引入文件夹');
   if (!fs) return;
   try {
     const dir = await fs.pickDirectory();
@@ -186,12 +209,12 @@ async function importDirectory() {
     }
   } catch (e) {
     console.error('Failed to import directory:', e);
+    // 选择框打不开时用户什么也看不到，必须说出来
+    void showAlert(`无法打开文件夹选择框：${messageOf(e)}`, {
+      title: '引入文件夹失败',
+      hint: '稍后重试；如果一直失败，重新启动应用后再试。',
+    });
   }
-}
-
-function closeContextMenu() {
-  contextMenu.value = null;
-  blankMenu.value = null;
 }
 
 /** 新建文件的父目录：目录本身 / 文件所在目录 */
@@ -200,10 +223,12 @@ function parentDirOf(path: string, isDir: boolean): string {
 }
 
 function startNewFile(path: string, isDir: boolean) {
+  if (!requireFs('新建文件')) return;
   newFileParent.value = parentDirOf(path, isDir);
   newFileName.value = '';
+  dialogError.value = '';
   showNewFile.value = true;
-  closeContextMenu();
+  closeContextMenus();
 }
 
 async function confirmNewFile() {
@@ -216,15 +241,17 @@ async function confirmNewFile() {
     await refreshDir(newFileParent.value);
     showNewFile.value = false;
   } catch (e) {
-    alert(`Failed to create file: ${e instanceof Error ? e.message : String(e)}`);
+    dialogError.value = `无法创建「${fileName}」：${messageOf(e)}。请换个名称，或确认对该文件夹有写入权限。`;
   }
 }
 
 function startNewDir(path: string, isDir: boolean) {
+  if (!requireFs('新建文件夹')) return;
   newDirParent.value = parentDirOf(path, isDir);
   newDirName.value = '';
+  dialogError.value = '';
   showNewDir.value = true;
-  closeContextMenu();
+  closeContextMenus();
 }
 
 async function confirmNewDir() {
@@ -236,16 +263,18 @@ async function confirmNewDir() {
     await refreshDir(newDirParent.value);
     showNewDir.value = false;
   } catch (e) {
-    alert(`Failed to create directory: ${e instanceof Error ? e.message : String(e)}`);
+    dialogError.value = `无法创建文件夹「${dirName}」：${messageOf(e)}。请换个名称，或确认对该文件夹有写入权限。`;
   }
 }
 
 function startRename(path: string, name: string, isDir = false) {
+  if (!requireFs('重命名')) return;
   renameOldPath.value = path;
   renameNewName.value = name;
   renameIsDir.value = isDir;
+  dialogError.value = '';
   showRename.value = true;
-  closeContextMenu();
+  closeContextMenus();
 }
 
 /** 文件名中的扩展名（含点）；没有则为空串 */
@@ -277,7 +306,7 @@ async function confirmRename() {
   const newPath = `${parentPath}/${newName}`;
   // 重命名只改名字：带分隔符会变成移动文件（`../x` 甚至移出工作区）
   if (newName.includes('/') || newName.includes('\\')) {
-    alert('重命名失败：名称不能包含路径分隔符');
+    dialogError.value = '名称不能包含路径分隔符（/ 或 \\），请只输入新的名称。';
     return;
   }
   if (newPath === oldPath) {
@@ -287,7 +316,7 @@ async function confirmRename() {
   try {
     // rename 会直接替换同名目标（内容被覆盖且无法恢复），动手前先拦下
     if (await renameTargetExists(parentPath, oldPath, newName)) {
-      alert(`重命名失败：${newName} 已存在`);
+      dialogError.value = `「${newName}」已存在，请换一个名称。`;
       return;
     }
     await fs.renamePath(oldPath, newPath);
@@ -300,17 +329,24 @@ async function confirmRename() {
     workspaceStore.notifyFsChange();
     showRename.value = false;
   } catch (e) {
-    alert(`Failed to rename: ${e instanceof Error ? e.message : String(e)}`);
+    dialogError.value = `无法重命名为「${newName}」：${messageOf(e)}`;
   }
 }
 
 async function confirmDelete(path: string, isDir: boolean) {
+  const fs = requireFs('删除');
   if (!fs) return;
-  const msg = isDir ? '确定删除该目录及其全部内容？' : '确定删除该文件？';
-  if (!confirm(msg)) {
-    closeContextMenu();
-    return;
-  }
+  // 和其它菜单项一样先收起菜单：否则它会一直留在确认框后面，
+  // 确认框关掉后焦点也回不到被右键的那一行
+  closeContextMenus();
+  const what = isDir ? '目录' : '文件';
+  const confirmed = await showConfirm(`将删除该${what}${isDir ? '及其中的全部内容' : ''}，删除后无法恢复。`, {
+    title: `确认删除${what}`,
+    confirmText: '删除',
+    danger: true,
+    hint: '已保存的标签页会随之关闭；有未保存修改的标签页会保留，保存时文件会被重新创建。',
+  });
+  if (!confirmed) return;
   try {
     await fs.deleteFile(path);
     // 已保存的标签页随之关闭；有未保存修改的保留（保存时文件会被重新创建）
@@ -319,11 +355,55 @@ async function confirmDelete(path: string, isDir: boolean) {
       [...expandedDirs.value].filter((p) => p !== path && !p.startsWith(`${path}/`)),
     );
     workspaceStore.notifyFsChange();
-    closeContextMenu();
   } catch (e) {
-    alert(`Failed to delete: ${e instanceof Error ? e.message : String(e)}`);
-    closeContextMenu();
+    void showAlert(`无法删除「${path.split('/').pop() || what}」：${messageOf(e)}`, {
+      title: '删除失败',
+      hint: '请确认该条目仍然存在，且你有删除它的权限。',
+    });
   }
+}
+
+/* ---- 菜单项（数据来自当前打开的菜单） ---- */
+
+function startNewFileFromMenu() {
+  const menu = entryMenuData.value;
+  if (!menu) return;
+  startNewFile(menu.path, menu.isDir);
+}
+
+function startNewDirFromMenu() {
+  const menu = entryMenuData.value;
+  if (!menu) return;
+  startNewDir(menu.path, menu.isDir);
+}
+
+function startRenameFromMenu() {
+  const menu = entryMenuData.value;
+  if (!menu) return;
+  startRename(menu.path, menu.name, menu.isDir);
+}
+
+function confirmDeleteFromMenu() {
+  const menu = entryMenuData.value;
+  if (!menu) return;
+  void confirmDelete(menu.path, menu.isDir);
+}
+
+function startNewFileFromBlank() {
+  const rootPath = blankMenuData.value?.rootPath;
+  if (!rootPath) return;
+  startNewFile(rootPath, true);
+}
+
+function startNewDirFromBlank() {
+  const rootPath = blankMenuData.value?.rootPath;
+  if (!rootPath) return;
+  startNewDir(rootPath, true);
+}
+
+function importFromBlankMenu() {
+  closeContextMenus();
+  void importDirectory();
 }
 
 function removeRoot(id: string) {
@@ -353,115 +433,153 @@ watch(() => workspaceStore.fsRevision, () => { void refreshTree(); });
 </script>
 
 <template>
-  <div class="workspace-sidebar" @click="closeContextMenu" @contextmenu="onBlankContextMenu">
-    <div class="sidebar-header">
-      <span class="sidebar-title">Workspace</span>
-      <button class="icon-btn" title="Import directory" @click="importDirectory">+</button>
+  <div class="workspace-sidebar" @contextmenu="onBlankContextMenu">
+    <div class="panel-header">
+      <span class="panel-title">工作区</span>
+      <button
+        class="icon-btn bordered"
+        title="引入文件夹"
+        aria-label="引入文件夹"
+        @click="importDirectory"
+      >
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+          <path d="M8 3.5v9M3.5 8h9" />
+        </svg>
+      </button>
     </div>
 
     <div class="sidebar-sort">
       <label class="sort-label" for="file-sort-field">排序</label>
-      <select id="file-sort-field" v-model="sortField" class="sort-select" title="文件排序方式">
+      <select id="file-sort-field" v-model="sortField" class="select select-sm sort-select" title="文件排序方式">
         <option v-for="f in FILE_SORT_FIELDS" :key="f.id" :value="f.id">{{ f.label }}</option>
       </select>
-      <button class="icon-btn sort-order-btn" :title="sortOrderTitle" @click="toggleSortOrder">
+      <button
+        class="icon-btn bordered sort-order-btn"
+        :title="sortOrderTitle"
+        :aria-label="sortOrderTitle"
+        @click="toggleSortOrder"
+      >
         {{ sortOrder === 'desc' ? '↓' : '↑' }}
       </button>
     </div>
 
-    <div ref="treeEl" class="tree-container">
+    <div ref="treeEl" class="tree-container" role="tree" aria-label="工作区文件">
       <div v-for="root in roots" :key="root.id" class="root-item" :data-root-path="root.path">
-        <div
-          class="tree-node root-node"
-          @click="toggleDir(root.path)"
-          @contextmenu="onContextMenu($event, { name: rootDirName(root), path: root.path, isDir: true })"
+        <TreeNodeRow
+          class="root-node"
+          :name="root.name"
+          :depth="1"
+          is-dir
+          :expanded="expandedDirs.has(root.path)"
+          :title="root.path"
+          @activate="toggleDir(root.path)"
+          @context-menu="(anchor, keyboard) => onEntryContextMenu({ name: rootDirName(root), path: root.path, isDir: true }, anchor, keyboard)"
         >
-          <span class="toggle">
-            {{ expandedDirs.has(root.path) ? '▼' : '▶' }}
-          </span>
-          <span class="file-icon folder-icon">📁</span>
-          <span class="name root-name">{{ root.name }}</span>
-          <button class="remove-root-btn" title="Remove from workspace" @click.stop="removeRoot(root.id)">×</button>
-        </div>
+          <template #actions>
+            <button
+              class="icon-btn danger remove-root-btn"
+              title="从工作区移除"
+              :aria-label="`从工作区移除 ${root.name}`"
+              @click.stop="removeRoot(root.id)"
+            >
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                <line x1="3" y1="3" x2="9" y2="9" />
+                <line x1="9" y1="3" x2="3" y2="9" />
+              </svg>
+            </button>
+          </template>
+        </TreeNodeRow>
 
-        <div v-if="expandedDirs.has(root.path)" class="children">
+        <div v-if="expandedDirs.has(root.path)" class="children" role="group">
           <FileTreeNode
             v-for="entry in getDirEntries(root.path)"
             :key="entry.path"
             :entry="entry"
             :expanded-dirs="expandedDirs"
             :dir-cache="sortedDirCache"
-            @toggle-dir="toggleDir"
+            :active-path="workspaceStore.activeTabPath"
             @file-click="onFileClick"
             @context-menu="onEntryContextMenu"
           />
-          <div v-if="getDirEntries(root.path).length === 0" class="empty-dir">
-            (empty)
-          </div>
+          <div v-if="getDirEntries(root.path).length === 0" class="empty-dir">（空）</div>
         </div>
       </div>
     </div>
 
     <!-- 条目右键菜单 -->
-    <div
-      v-if="contextMenu"
-      class="context-menu"
-      :style="{ left: contextMenu.x + 'px', top: contextMenu.y + 'px' }"
-      @click.stop
-    >
-      <button class="menu-item" @click="startNewFile(contextMenu.path, contextMenu.isDir)">新建文件</button>
-      <button class="menu-item" @click="startNewDir(contextMenu.path, contextMenu.isDir)">新建文件夹</button>
-      <button class="menu-item" @click="startRename(contextMenu.path, contextMenu.name, contextMenu.isDir)">重命名</button>
-      <button class="menu-item danger" @click="confirmDelete(contextMenu.path, contextMenu.isDir)">删除</button>
+    <div v-if="entryMenuOpen" ref="entryMenuEl" class="menu" v-bind="entryMenuBind">
+      <button class="menu-item" role="menuitem" @click="startNewFileFromMenu">新建文件</button>
+      <button class="menu-item" role="menuitem" @click="startNewDirFromMenu">新建文件夹</button>
+      <button class="menu-item" role="menuitem" @click="startRenameFromMenu">重命名</button>
+      <div class="menu-sep" role="separator" />
+      <button class="menu-item danger" role="menuitem" @click="confirmDeleteFromMenu">删除</button>
     </div>
 
     <!-- 空白区域右键菜单 -->
-    <div
-      v-if="blankMenu"
-      class="context-menu"
-      :style="{ left: blankMenu.x + 'px', top: blankMenu.y + 'px' }"
-      @click.stop
-    >
-      <button v-if="blankMenu.rootPath" class="menu-item" @click="startNewFile(blankMenu.rootPath, true)">新建文件</button>
-      <button v-if="blankMenu.rootPath" class="menu-item" @click="startNewDir(blankMenu.rootPath, true)">新建文件夹</button>
-      <button class="menu-item" @click="importDirectory(); closeContextMenu()">引入文件夹</button>
+    <div v-if="blankMenuOpen" ref="blankMenuEl" class="menu" v-bind="blankMenuBind">
+      <button v-if="blankMenuData?.rootPath" class="menu-item" role="menuitem" @click="startNewFileFromBlank">新建文件</button>
+      <button v-if="blankMenuData?.rootPath" class="menu-item" role="menuitem" @click="startNewDirFromBlank">新建文件夹</button>
+      <button class="menu-item" role="menuitem" @click="importFromBlankMenu">引入文件夹</button>
     </div>
 
     <!-- 新建文件对话框 -->
-    <div v-if="showNewFile" class="modal-overlay" @click="showNewFile = false">
-      <div class="modal" @click.stop>
-        <h3>新建文件</h3>
-        <input v-model="newFileName" placeholder="filename.http" @keyup.enter="confirmNewFile" autofocus />
-        <div class="modal-actions">
-          <button @click="showNewFile = false">取消</button>
-          <button class="primary" @click="confirmNewFile">创建</button>
-        </div>
+    <BaseModal :open="showNewFile" title="新建文件" @close="showNewFile = false">
+      <div class="field">
+        <label class="field-label" for="new-file-name">文件名</label>
+        <input
+          id="new-file-name"
+          v-model="newFileName"
+          class="input"
+          placeholder="filename.http"
+          autofocus
+          @keyup.enter="confirmNewFile"
+        >
+        <p v-if="dialogError" class="field-error" role="alert">{{ dialogError }}</p>
       </div>
-    </div>
+      <template #actions>
+        <button class="btn" @click="showNewFile = false">取消</button>
+        <button class="btn btn-primary" :disabled="!newFileName.trim()" @click="confirmNewFile">创建</button>
+      </template>
+    </BaseModal>
 
     <!-- 新建文件夹对话框 -->
-    <div v-if="showNewDir" class="modal-overlay" @click="showNewDir = false">
-      <div class="modal" @click.stop>
-        <h3>新建文件夹</h3>
-        <input v-model="newDirName" placeholder="folder-name" @keyup.enter="confirmNewDir" autofocus />
-        <div class="modal-actions">
-          <button @click="showNewDir = false">取消</button>
-          <button class="primary" @click="confirmNewDir">创建</button>
-        </div>
+    <BaseModal :open="showNewDir" title="新建文件夹" @close="showNewDir = false">
+      <div class="field">
+        <label class="field-label" for="new-dir-name">文件夹名称</label>
+        <input
+          id="new-dir-name"
+          v-model="newDirName"
+          class="input"
+          placeholder="folder-name"
+          autofocus
+          @keyup.enter="confirmNewDir"
+        >
+        <p v-if="dialogError" class="field-error" role="alert">{{ dialogError }}</p>
       </div>
-    </div>
+      <template #actions>
+        <button class="btn" @click="showNewDir = false">取消</button>
+        <button class="btn btn-primary" :disabled="!newDirName.trim()" @click="confirmNewDir">创建</button>
+      </template>
+    </BaseModal>
 
     <!-- 重命名对话框 -->
-    <div v-if="showRename" class="modal-overlay" @click="showRename = false">
-      <div class="modal" @click.stop>
-        <h3>重命名</h3>
-        <input v-model="renameNewName" @keyup.enter="confirmRename" autofocus />
-        <div class="modal-actions">
-          <button @click="showRename = false">取消</button>
-          <button class="primary" @click="confirmRename">重命名</button>
-        </div>
+    <BaseModal :open="showRename" title="重命名" @close="showRename = false">
+      <div class="field">
+        <label class="field-label" for="rename-name">{{ renameIsDir ? '文件夹名称' : '文件名' }}</label>
+        <input
+          id="rename-name"
+          v-model="renameNewName"
+          class="input"
+          autofocus
+          @keyup.enter="confirmRename"
+        >
+        <p v-if="dialogError" class="field-error" role="alert">{{ dialogError }}</p>
       </div>
-    </div>
+      <template #actions>
+        <button class="btn" @click="showRename = false">取消</button>
+        <button class="btn btn-primary" :disabled="!renameNewName.trim()" @click="confirmRename">重命名</button>
+      </template>
+    </BaseModal>
   </div>
 </template>
 
@@ -475,72 +593,18 @@ watch(() => workspaceStore.fsRevision, () => { void refreshTree(); });
   user-select: none;
 }
 
-.sidebar-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 6px 8px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-panel);
-}
-
-.sidebar-title {
-  font-size: calc(11px * var(--font-scale, 1));
-  text-transform: uppercase;
-  color: var(--fg-muted);
-  letter-spacing: 0.5px;
-  font-weight: 600;
-}
-
-.icon-btn {
-  border: 1px solid var(--border-strong);
-  border-radius: 3px;
-  background: var(--bg-button);
-  cursor: pointer;
-  font-size: calc(14px * var(--font-scale, 1));
-  /* 图标字形随字号缩放，按钮盒子同步放大以免溢出 */
-  width: calc(22px * var(--font-scale, 1));
-  height: calc(22px * var(--font-scale, 1));
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--fg-secondary);
-}
-
-.icon-btn:hover {
-  background: var(--bg-button-hover);
-  color: var(--fg-strong);
-}
-
 .sidebar-sort {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 8px;
+  padding: var(--space-1) var(--space-2);
   border-bottom: 1px solid var(--border);
 }
 
 .sort-label {
-  font-size: calc(11px * var(--font-scale, 1));
-  color: var(--fg-muted);
   flex-shrink: 0;
-}
-
-.sort-select {
-  flex: 1;
-  min-width: 0;
-  padding: 1px 4px;
-  border: 1px solid var(--border-strong);
-  border-radius: 3px;
-  background: var(--bg-button);
-  color: var(--fg-secondary);
+  color: var(--fg-muted);
   font-size: calc(11px * var(--font-scale, 1));
-  cursor: pointer;
-}
-
-.sort-select:hover {
-  background: var(--bg-button-hover);
-  color: var(--fg-strong);
 }
 
 .sort-order-btn {
@@ -550,178 +614,23 @@ watch(() => workspaceStore.fsRevision, () => { void refreshTree(); });
 .tree-container {
   flex: 1;
   overflow: auto;
-  padding: 4px 0;
+  padding: var(--space-1) 0;
 }
 
 .root-item {
   margin-bottom: 2px;
 }
 
-.tree-node {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
-  cursor: pointer;
-  font-size: calc(13px * var(--font-scale, 1));
-  color: var(--fg);
-}
-
-.tree-node:hover {
-  background: var(--bg-hover);
-}
-
-.toggle {
-  width: 12px;
-  font-size: calc(10px * var(--font-scale, 1));
-  color: var(--fg-muted);
-  text-align: center;
-  flex-shrink: 0;
-}
-
-.file-icon {
-  font-size: calc(14px * var(--font-scale, 1));
-  flex-shrink: 0;
-}
-
-.name {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  flex: 1;
-}
-
-.root-name {
+/* 工作区根目录的名称加粗（行本身在 TreeNodeRow 里） */
+.root-node :deep(.name) {
   font-weight: 600;
 }
 
-.remove-root-btn {
-  border: none;
-  background: none;
-  cursor: pointer;
-  color: var(--fg-muted);
-  font-size: calc(16px * var(--font-scale, 1));
-  padding: 0 4px;
-  opacity: 0;
-  transition: opacity 0.15s;
-}
-
-.tree-node:hover .remove-root-btn {
-  opacity: 1;
-}
-
-.remove-root-btn:hover {
-  color: var(--danger);
-}
-
 .empty-dir {
-  font-size: calc(11px * var(--font-scale, 1));
   color: var(--fg-muted);
+  font-size: calc(11px * var(--font-scale, 1));
   font-style: italic;
-  padding: 2px 0;
-}
-
-.context-menu {
-  position: fixed;
-  background: var(--bg-chrome);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  box-shadow: 0 4px 12px var(--shadow);
-  padding: 4px 0;
-  z-index: 10000;
-  min-width: 140px;
-}
-
-.menu-item {
-  display: block;
-  width: 100%;
-  text-align: left;
-  padding: 4px 12px;
-  border: none;
-  background: none;
-  cursor: pointer;
-  font-size: calc(13px * var(--font-scale, 1));
-  color: var(--fg);
-}
-
-.menu-item:hover {
-  background: var(--bg-hover);
-}
-
-.menu-item.danger {
-  color: var(--danger);
-}
-
-.menu-item.danger:hover {
-  background: var(--danger-bg);
-}
-
-.modal-overlay {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: var(--overlay);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 10001;
-}
-
-.modal {
-  background: var(--bg-chrome);
-  border-radius: 8px;
-  padding: 16px 20px;
-  min-width: 320px;
-  box-shadow: 0 8px 24px var(--shadow);
-}
-
-.modal h3 {
-  font-size: calc(14px * var(--font-scale, 1));
-  margin-bottom: 12px;
-  color: var(--fg);
-}
-
-.modal input {
-  width: 100%;
-  padding: 6px 8px;
-  border: 1px solid var(--border-strong);
-  border-radius: 4px;
-  font-size: calc(13px * var(--font-scale, 1));
-  font-family: var(--font-editor);
-}
-
-.modal input:focus {
-  outline: none;
-  border-color: var(--focus);
-  box-shadow: 0 0 0 2px var(--focus-ring);
-}
-
-.modal-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 12px;
-}
-
-.modal-actions button {
-  padding: 4px 12px;
-  border: 1px solid var(--border-strong);
-  border-radius: 4px;
-  background: var(--bg-button);
-  color: var(--fg-secondary);
-  cursor: pointer;
-  font-size: calc(13px * var(--font-scale, 1));
-}
-
-.modal-actions button.primary {
-  background: var(--success);
-  color: var(--success-fg);
-  border-color: var(--success);
-}
-
-.modal-actions button.primary:hover {
-  background: var(--success-hover);
+  line-height: var(--control-h-md);
+  user-select: none;
 }
 </style>

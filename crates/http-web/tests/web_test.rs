@@ -16,7 +16,10 @@ async fn spawn(no_auth: bool) -> String {
             .with_token("secret-token".to_string())
             .build()
     };
-    let addr = server.bind_ephemeral().await;
+    let addr = server
+        .bind_ephemeral()
+        .await
+        .expect("bind ephemeral test server");
     format!("http://{addr}")
 }
 
@@ -28,7 +31,10 @@ async fn spawn_auth() -> String {
     let server = Server::builder()
         .with_token("secret-token".to_string())
         .build();
-    let addr = server.bind_ephemeral().await;
+    let addr = server
+        .bind_ephemeral()
+        .await
+        .expect("bind ephemeral test server");
     format!("http://{addr}")
 }
 
@@ -384,7 +390,10 @@ async fn file_refs_resolve_against_the_configured_base_dir() {
     let server = http_web::Server::builder()
         .with_base_dir(tmp.path().to_path_buf())
         .build();
-    let addr = server.bind_ephemeral().await;
+    let addr = server
+        .bind_ephemeral()
+        .await
+        .expect("bind ephemeral test server");
 
     let (status, json) = post_source(
         &format!("http://{addr}"),

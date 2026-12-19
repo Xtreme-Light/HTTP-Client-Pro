@@ -212,3 +212,79 @@ describe('environment store load — shape validation', () => {
     expect(s.current).toBe('dev');
   });
 });
+
+describe('environment store rename', () => {
+  it('renameVar moves the value and keeps the variable where it was', () => {
+    const s = useEnvironmentStore();
+    s.setVar('host', 'a.local');
+    s.setVar('token', 'secret');
+
+    s.renameVar('host', 'base-url');
+
+    // 先删再加会把改名的那一个挪到最后；这里必须留在原位
+    expect(s.vars).toEqual({ 'base-url': 'a.local', token: 'secret' });
+    expect(s.resolve('host')).toBeUndefined();
+    expect(s.resolve('base-url')).toBe('a.local');
+  });
+
+  it('renameVar does not overwrite an existing variable', () => {
+    const s = useEnvironmentStore();
+    s.setVar('a', '1');
+    s.setVar('b', '2');
+
+    s.renameVar('a', 'b');
+
+    expect(s.vars).toEqual({ a: '1', b: '2' });
+  });
+
+  it('renameVar ignores unknown variables and only touches the current environment', () => {
+    const s = useEnvironmentStore();
+    s.setVar('a', '1');
+    s.setCurrent('staging');
+    s.setVar('a', 'staging-value');
+
+    s.renameVar('a', 'renamed');
+    s.renameVar('missing', 'whatever');
+
+    expect(s.vars).toEqual({ renamed: 'staging-value' });
+    s.setCurrent('dev');
+    expect(s.vars).toEqual({ a: '1' });
+  });
+
+  it('renameEnv keeps the position, and the current environment follows its new name', async () => {
+    const s = useEnvironmentStore();
+    s.addEnv('prod');
+    s.renameEnv('staging', 'preprod');
+
+    expect(s.envNames).toEqual(['dev', 'preprod', 'prod']);
+
+    s.setCurrent('preprod');
+    s.setVar('host', 'pre.local');
+    s.renameEnv('preprod', 'stage');
+
+    expect(s.envNames).toEqual(['dev', 'stage', 'prod']);
+    expect(s.current).toBe('stage');
+    expect(s.vars).toEqual({ host: 'pre.local' });
+    await nextTick();
+    expect(JSON.parse(localStorage.getItem('http-client-pro:envs')!)).toHaveProperty('stage', { host: 'pre.local' });
+    expect(localStorage.getItem('http-client-pro:current-env')).toBe('stage');
+  });
+
+  it('renameEnv refuses a name that is already taken', () => {
+    const s = useEnvironmentStore();
+
+    s.renameEnv('dev', 'staging');
+
+    expect(s.envNames).toEqual(['dev', 'staging']);
+    expect(s.current).toBe('dev');
+  });
+
+  it("addEnv ignores '__proto__': writing it would replace the object's prototype", () => {
+    const s = useEnvironmentStore();
+
+    s.addEnv('__proto__');
+
+    expect(s.envNames).toEqual(['dev', 'staging']);
+    expect(Object.getPrototypeOf(s.envs)).toBe(Object.prototype);
+  });
+});

@@ -23,11 +23,15 @@ import {
 import EditorPane from './components/EditorPane.vue';
 import EditorTabBar from './components/EditorTabBar.vue';
 import SettingsPane from './components/SettingsPane.vue';
+import EnvironmentPane from './components/EnvironmentPane.vue';
 import ResponsePane from './components/ResponsePane.vue';
 import RequestPanel from './components/RequestPanel.vue';
 import WorkspaceSidebar from './components/WorkspaceSidebar.vue';
 import TitleBar from './components/TitleBar.vue';
 import UpdateDialog from './components/UpdateDialog.vue';
+import AppDialogs from './components/AppDialogs.vue';
+import { showAlert, showPrompt } from './composables/useDialogs';
+import { requireFs, saveWithFeedback } from './composables/useFileSystem';
 
 const requestStore = useRequestStore();
 const requestsStore = useRequestsStore();
@@ -153,6 +157,13 @@ async function refreshCleanTabsFromDisk() {
 
 /* ================= 文件操作 ================= */
 
+const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** 已经在标签页里打开的示例（示例标签页的路径是 `__example_<id>__`） */
+const openExampleIds = computed(() =>
+  workspaceStore.tabs.flatMap((t) => (t.type === 'example' ? [t.path.replace(/^__example_|__$/g, '')] : [])),
+);
+
 /** 待写入磁盘的内容 — 取标签页的最新内容（编辑器回写 store 有防抖延迟） */
 function contentToSave(path: string): string {
   return workspaceStore.getTab(path)?.content ?? requestStore.source;
@@ -160,12 +171,8 @@ function contentToSave(path: string): string {
 
 async function saveFile() {
   if (!workspaceStore.canSave) return;
-  try {
-    // 未命名标签页由 store 统一保存到默认工作区目录
-    await workspaceStore.saveTab();
-  } catch (e) {
-    alert(`Failed to save: ${e instanceof Error ? e.message : String(e)}`);
-  }
+  // 未命名标签页由 store 统一保存到默认工作区目录；没有文件系统或写入失败时会提示
+  await saveWithFeedback(workspaceStore);
 }
 
 /** 标签页右键菜单「另存为…」— 事件携带来源标签路径 */
@@ -179,7 +186,7 @@ function onAppSaveAs(e: Event) {
  * sourcePath 指定来源标签页（右键菜单触发时），默认当前激活标签页。
  */
 async function saveAs(sourcePath?: string | null) {
-  const fs = getFs();
+  const fs = requireFs('另存为');
   if (!fs) return;
   const prevPath = sourcePath ?? workspaceStore.currentFilePath;
   const prevTab = prevPath ? workspaceStore.getTab(prevPath) : null;
@@ -192,8 +199,13 @@ async function saveAs(sourcePath?: string | null) {
   try {
     name = await fs.pickSavePath(defaultName);
   } catch {
-    // 非 Tauri 环境回退为 prompt
-    name = prompt('Save as (full path):', defaultName);
+    // 非 Tauri 环境没有原生保存对话框，回退为应用内输入框
+    name = await showPrompt('输入文件的完整路径：', {
+      title: '另存为',
+      defaultValue: defaultName,
+      inputLabel: '保存路径',
+      confirmText: '保存',
+    });
   }
   if (!name) return;
   const content = prevPath ? contentToSave(prevPath) : requestStore.source;
@@ -220,7 +232,10 @@ async function saveAs(sourcePath?: string | null) {
     }
     workspaceStore.notifyFsChange();
   } catch (e) {
-    alert(`Failed to save: ${e instanceof Error ? e.message : String(e)}`);
+    void showAlert(`无法保存到「${name}」：${messageOf(e)}`, {
+      title: '保存失败',
+      hint: '请换一个保存位置，或确认对该文件夹有写入权限。',
+    });
   }
 }
 
@@ -231,7 +246,7 @@ function newFile() {
 
 /** 打开文件：弹出文件选择对话框并载入标签页 */
 async function openFilePicker() {
-  const fs = getFs();
+  const fs = requireFs('打开文件');
   if (!fs) return;
   try {
     const path = await fs.pickFile();
@@ -240,7 +255,10 @@ async function openFilePicker() {
     const name = path.split('/').pop() || path;
     await workspaceStore.openFile(path, name, content);
   } catch (e) {
-    alert(`Failed to open file: ${e instanceof Error ? e.message : String(e)}`);
+    void showAlert(`无法打开文件：${messageOf(e)}`, {
+      title: '打开文件失败',
+      hint: '请确认文件仍然存在且可以读取，然后重新打开。',
+    });
   }
 }
 
@@ -294,7 +312,7 @@ async function checkForUpdates(manual: boolean) {
   try {
     const info = await checkUpdate(settings.updateSource);
     if (!info) {
-      if (manual) alert('当前已是最新版本');
+      if (manual) void showAlert('当前已是最新版本。', { title: '检查更新' });
       return;
     }
     if (!manual && info.version === getIgnoredVersion()) return;
@@ -302,8 +320,10 @@ async function checkForUpdates(manual: boolean) {
     showUpdateDialog.value = true;
   } catch (e) {
     if (manual) {
-      const msg = e instanceof Error ? e.message : String(e);
-      alert(`检查更新失败：${msg}\n\n如 GitHub 访问较慢，可在「设置 → 关于我们」切换为 CNB 镜像源。`);
+      void showAlert(`检查更新失败：${messageOf(e)}`, {
+        title: '检查更新失败',
+        hint: '请检查网络连接；如 GitHub 访问较慢，可在「设置 → 关于我们」把更新下载源切换为 CNB 镜像。',
+      });
     }
   } finally {
     checkingUpdate.value = false;
@@ -312,7 +332,10 @@ async function checkForUpdates(manual: boolean) {
 
 function onUpdateOpenPage() {
   void openReleasePage(settings.updateSource).catch((e) => {
-    alert(`打开下载页失败：${e instanceof Error ? e.message : String(e)}`);
+    void showAlert(`打开下载页失败：${messageOf(e)}`, {
+      title: '无法打开下载页',
+      hint: '请稍后重试，或手动访问 GitHub Releases 页面下载安装包。',
+    });
   });
 }
 
@@ -387,7 +410,10 @@ function onGlobalKeydown(e: KeyboardEvent) {
       :sidebar-visible="showSidebar"
       @toggle-sidebar="showSidebar = !showSidebar"
       @open-settings="workspaceStore.openSettings()"
+      @open-environment="workspaceStore.openEnvironment()"
       @open-example="workspaceStore.openExample($event)"
+      :open-examples="openExampleIds"
+      :current-environment="envStore.current"
       @check-updates="checkForUpdates(true)"
     />
 
@@ -398,6 +424,9 @@ function onGlobalKeydown(e: KeyboardEvent) {
       @close="showUpdateDialog = false"
       @open-page="onUpdateOpenPage"
     />
+
+    <!-- 应用内对话框（提示 / 确认 / 输入）的宿主，放在最后保证盖在其它内容之上 -->
+    <AppDialogs />
 
     <!-- Main body: horizontal split — sidebar | center -->
     <div class="app-body">
@@ -416,6 +445,7 @@ function onGlobalKeydown(e: KeyboardEvent) {
                 <EditorTabBar />
                 <div class="pane-body">
                   <SettingsPane v-if="workspaceStore.isSettingsActive" />
+                  <EnvironmentPane v-else-if="workspaceStore.isEnvironmentActive" />
                   <EditorPane v-else />
                 </div>
               </div>

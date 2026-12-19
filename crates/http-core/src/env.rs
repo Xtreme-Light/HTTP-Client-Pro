@@ -19,6 +19,15 @@ use std::path::{Path, PathBuf};
 
 use crate::dynamic::resolve_dynamic;
 
+/// `{{ }}` 替换的目标上下文：决定字符串值要不要按 JSON 转义并加引号。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubstContext {
+    /// 纯文本（URL、header、非 JSON 的 body）：值原样插入。
+    Text,
+    /// JSON 体：不在既有引号内的字符串值按 JSON 转义并包上引号。
+    Json,
+}
+
 /// A variable value: either a plain string or a JSON value (number, bool,
 /// array, object). JSON values let pre-request scripts stash structured data
 /// (`request.variables.set("clients", [ … ])`) that JSONPath loops iterate.
@@ -38,23 +47,17 @@ impl VarValue {
     ///   A `Json` string renders as its inner text when the placeholder is
     ///   already inside quotes (or in a non-JSON context) and as a quoted JSON
     ///   string otherwise.
-    pub fn to_substitution(&self, json_quote: bool) -> String {
-        match self {
-            VarValue::Str(s) => {
-                if json_quote {
-                    serde_json::Value::String(s.clone()).to_string()
-                } else {
-                    s.clone()
-                }
-            }
-            VarValue::Json(serde_json::Value::String(s)) => {
-                if json_quote {
-                    serde_json::Value::String(s.clone()).to_string()
-                } else {
-                    s.clone()
-                }
-            }
-            VarValue::Json(v) => v.to_string(),
+    pub fn to_substitution(&self, ctx: SubstContext) -> String {
+        // 数字 / 布尔 / 数组 / 对象无论上下文都渲染成紧凑 JSON；
+        // 字符串值由 `ctx` 决定原样插入还是按 JSON 转义加引号。
+        let raw = match self {
+            VarValue::Str(s) => s.clone(),
+            VarValue::Json(serde_json::Value::String(s)) => s.clone(),
+            VarValue::Json(v) => return v.to_string(),
+        };
+        match ctx {
+            SubstContext::Text => raw,
+            SubstContext::Json => serde_json::Value::String(raw).to_string(),
         }
     }
 
@@ -251,7 +254,7 @@ impl Environment {
 /// string values are inserted verbatim, never quoted). Undefined references
 /// are preserved verbatim, including any inner whitespace.
 pub fn substitute(text: &str, env: &Environment) -> String {
-    substitute_impl(text, env, false)
+    substitute_impl(text, env, SubstContext::Text)
 }
 
 /// JSON-aware substitution (plan §7.3 G24): a `Str` value inserted at a
@@ -259,10 +262,10 @@ pub fn substitute(text: &str, env: &Environment) -> String {
 /// and quoted, so `"id": {{$random.uuid}}` yields valid JSON. Numbers, bools,
 /// arrays and objects render bare/compact regardless.
 pub fn substitute_json(text: &str, env: &Environment) -> String {
-    substitute_impl(text, env, true)
+    substitute_impl(text, env, SubstContext::Json)
 }
 
-fn substitute_impl(text: &str, env: &Environment, json_context: bool) -> String {
+fn substitute_impl(text: &str, env: &Environment, ctx: SubstContext) -> String {
     let mut out = String::with_capacity(text.len());
     let bytes = text.char_indices().collect::<Vec<_>>();
     let mut i = 0;
@@ -274,22 +277,26 @@ fn substitute_impl(text: &str, env: &Environment, json_context: bool) -> String 
                     Some(value) => {
                         // Determine whether this placeholder is already inside
                         // a JSON string literal (adjacent `"`), in which case
-                        // we must NOT add quotes.
-                        let json_quote = if json_context {
-                            let prev_quote = i > 0 && bytes[i - 1].1 == '"';
-                            let next_idx = end + 1;
-                            let next_quote = next_idx < bytes.len() && bytes[next_idx].1 == '"';
-                            !(prev_quote || next_quote)
-                        } else {
-                            false
+                        // the value must NOT be re-quoted: it substitutes as
+                        // plain text even in JSON context.
+                        let effective = match ctx {
+                            SubstContext::Text => SubstContext::Text,
+                            SubstContext::Json => {
+                                let prev_quote = i > 0 && bytes[i - 1].1 == '"';
+                                let next_idx = end + 1;
+                                let next_quote = next_idx < bytes.len() && bytes[next_idx].1 == '"';
+                                if prev_quote || next_quote {
+                                    SubstContext::Text
+                                } else {
+                                    SubstContext::Json
+                                }
+                            }
                         };
-                        out.push_str(&value.to_substitution(json_quote));
+                        out.push_str(&value.to_substitution(effective));
                     }
                     None => {
                         // Preserve the original span (incl. whitespace) verbatim.
-                        out.push_str(
-                            &text[bytes[i].0..bytes[end].0 + bytes[end].1.len_utf8()],
-                        );
+                        out.push_str(&text[bytes[i].0..bytes[end].0 + bytes[end].1.len_utf8()]);
                     }
                 }
                 i = end + 1;
@@ -533,7 +540,8 @@ mod tests {
     #[test]
     fn dynamic_variable_scan() {
         // `$random.uuid` and `$.clients..id` must scan as identifiers.
-        let refs = collect_references("{{$random.uuid}} {{$.clients..id}} {{$random.integer(1,100)}}");
+        let refs =
+            collect_references("{{$random.uuid}} {{$.clients..id}} {{$random.integer(1,100)}}");
         assert_eq!(
             refs,
             vec![
@@ -569,9 +577,15 @@ mod tests {
         let mut env = Environment::new();
         env.set_value(Layer::Request, "id", VarValue::Str("abc".into()));
         // Not already quoted → quoted.
-        assert_eq!(substitute_json(r#"{"id": {{id}}}"#, &env), r#"{"id": "abc"}"#);
+        assert_eq!(
+            substitute_json(r#"{"id": {{id}}}"#, &env),
+            r#"{"id": "abc"}"#
+        );
         // Already quoted → not double-quoted.
-        assert_eq!(substitute_json(r#"{"id": "{{id}}"}"#, &env), r#"{"id": "abc"}"#);
+        assert_eq!(
+            substitute_json(r#"{"id": "{{id}}"}"#, &env),
+            r#"{"id": "abc"}"#
+        );
         // Non-JSON substitution never quotes.
         assert_eq!(substitute("{{id}}", &env), "abc");
     }
@@ -590,9 +604,15 @@ mod tests {
         let mut env = Environment::new();
         env.set_json(Layer::Request, "name", serde_json::json!("George"));
         // Quoted placeholder must not gain a second pair of quotes.
-        assert_eq!(substitute_json(r#"{"n": "{{name}}"}"#, &env), r#"{"n": "George"}"#);
+        assert_eq!(
+            substitute_json(r#"{"n": "{{name}}"}"#, &env),
+            r#"{"n": "George"}"#
+        );
         // Bare placeholder gets auto-quoted.
-        assert_eq!(substitute_json(r#"{"n": {{name}}}"#, &env), r#"{"n": "George"}"#);
+        assert_eq!(
+            substitute_json(r#"{"n": {{name}}}"#, &env),
+            r#"{"n": "George"}"#
+        );
         // Non-JSON substitution renders the inner text.
         assert_eq!(substitute("/x/{{name}}", &env), "/x/George");
     }
@@ -628,8 +648,14 @@ mod tests {
         assert_eq!(env.get("shared_key").as_deref(), Some("s"));
         assert_eq!(env.get("secret").as_deref(), Some("hidden"));
         // Non-string JSON keeps its shape for bare insertion into JSON bodies.
-        assert_eq!(env.get_value("show_env"), Some(VarValue::Json(serde_json::json!(1))));
-        assert_eq!(substitute_json(r#"{"n": {{show_env}}}"#, &env), r#"{"n": 1}"#);
+        assert_eq!(
+            env.get_value("show_env"),
+            Some(VarValue::Json(serde_json::json!(1)))
+        );
+        assert_eq!(
+            substitute_json(r#"{"n": {{show_env}}}"#, &env),
+            r#"{"n": 1}"#
+        );
         // Arrays round-trip for JSONPath loops.
         match env.get_value("clients").unwrap() {
             VarValue::Json(serde_json::Value::Array(a)) => assert_eq!(a.len(), 2),
@@ -658,11 +684,7 @@ mod tests {
     #[test]
     fn load_env_files_unknown_environment_errors() {
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            tmp.path().join("http-client.env.json"),
-            r#"{ "dev": {} }"#,
-        )
-        .unwrap();
+        std::fs::write(tmp.path().join("http-client.env.json"), r#"{ "dev": {} }"#).unwrap();
         let err = load_env_files(Some("prod"), None, tmp.path()).unwrap_err();
         assert!(matches!(err, EnvLoadError::NotFound { .. }));
     }
@@ -684,11 +706,15 @@ mod tests {
     #[test]
     fn private_sibling_naming() {
         assert_eq!(
-            private_sibling(Path::new("/x/http-client.env.json")).file_name().unwrap(),
+            private_sibling(Path::new("/x/http-client.env.json"))
+                .file_name()
+                .unwrap(),
             "http-client.private.env.json"
         );
         assert_eq!(
-            private_sibling(Path::new("/x/custom.env.json")).file_name().unwrap(),
+            private_sibling(Path::new("/x/custom.env.json"))
+                .file_name()
+                .unwrap(),
             "custom.private.env.json"
         );
     }

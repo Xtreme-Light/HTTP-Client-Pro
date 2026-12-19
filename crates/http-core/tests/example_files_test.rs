@@ -52,7 +52,11 @@ fn example_src(name: &str) -> String {
 
 fn parse_example(name: &str) -> RequestsFile {
     let file = parse_file(&example_src(name)).unwrap_or_else(|e| panic!("parse {name}: {e}"));
-    assert!(file.diagnostics.is_empty(), "{name}: {:?}", file.diagnostics);
+    assert!(
+        file.diagnostics.is_empty(),
+        "{name}: {:?}",
+        file.diagnostics
+    );
     file
 }
 
@@ -226,7 +230,8 @@ fn fake_httpbin(server: &MockServer) -> FakeHttpbin<'_> {
 
     let redirect = server.mock(|when, then| {
         when.method(Method::GET).path("/status/301");
-        then.status(301).header("Location", "https://httpbin.org/get");
+        then.status(301)
+            .header("Location", "https://httpbin.org/get");
     });
 
     let cookies_no_jar = server.mock(|when, then| {
@@ -318,27 +323,31 @@ fn fake_httpbin(server: &MockServer) -> FakeHttpbin<'_> {
 
     // RequestWithLoop.http — both loop requests send `clientId`, so one echo per
     // client serves all six iterations.
-    let client_echoes = [(1, "George", "Franklin", 100), (2, "John", "Doe", 1500), (3, "Eduardo", "Rodriquez", 10)]
-        .into_iter()
-        .map(|(id, first, last, balance)| {
-            server.mock(move |when, then| {
-                when.method(Method::POST)
-                    .path("/post")
-                    .body_contains(format!(r#""clientId": {id}"#));
-                json(
-                    then,
-                    serde_json::json!({
-                        "json": {
-                            "clientId": id,
-                            "firstName": first,
-                            "lastName": last,
-                            "balance": balance
-                        }
-                    }),
-                );
-            })
+    let client_echoes = [
+        (1, "George", "Franklin", 100),
+        (2, "John", "Doe", 1500),
+        (3, "Eduardo", "Rodriquez", 10),
+    ]
+    .into_iter()
+    .map(|(id, first, last, balance)| {
+        server.mock(move |when, then| {
+            when.method(Method::POST)
+                .path("/post")
+                .body_contains(format!(r#""clientId": {id}"#));
+            json(
+                then,
+                serde_json::json!({
+                    "json": {
+                        "clientId": id,
+                        "firstName": first,
+                        "lastName": last,
+                        "balance": balance
+                    }
+                }),
+            );
         })
-        .collect();
+    })
+    .collect();
 
     FakeHttpbin {
         cookies_no_jar,
@@ -402,7 +411,9 @@ fn get_example_keeps_names_tags_continuations_and_redirects() {
     // Doc tags bind to the request below them.
     assert!(r[4].tags.contains(&http_core::model::DocTag::NoRedirect));
     assert!(r[5].tags.contains(&http_core::model::DocTag::NoCookieJar));
-    assert!(r[6].tags.contains(&http_core::model::DocTag::NoAutoEncoding));
+    assert!(r[6]
+        .tags
+        .contains(&http_core::model::DocTag::NoAutoEncoding));
     assert!(r[0].tags.is_empty());
 
     // `//TIP …` between the request and its trailer is insignificant.
@@ -412,7 +423,10 @@ fn get_example_keeps_names_tags_continuations_and_redirects() {
     );
     assert_eq!(
         r[10].output_redirect.as_ref().map(|o| (&o.path, o.force)),
-        Some((&"{{$historyFolder}}/my-forced-response.json".to_string(), true))
+        Some((
+            &"{{$historyFolder}}/my-forced-response.json".to_string(),
+            true
+        ))
     );
 
     // A bare `HTTP/2` on the request line.
@@ -463,10 +477,9 @@ fn script_and_loop_examples_carry_their_pre_and_post_scripts() {
         Some(ResponseHandler::Inline { .. })
     ));
     assert!(looped[1].pre_request_script.is_none());
-    assert!(looped.iter().all(|r| matches!(
-        r.response_handler,
-        Some(ResponseHandler::Inline { .. })
-    )));
+    assert!(looped
+        .iter()
+        .all(|r| matches!(r.response_handler, Some(ResponseHandler::Inline { .. }))));
 
     let scripts = parse_example("RequestWithScripts.http").requests;
     assert_eq!(
@@ -477,7 +490,10 @@ fn script_and_loop_examples_carry_their_pre_and_post_scripts() {
         4
     );
     assert_eq!(
-        scripts.iter().filter(|r| r.response_handler.is_some()).count(),
+        scripts
+            .iter()
+            .filter(|r| r.response_handler.is_some())
+            .count(),
         7
     );
     // `client.global.clearAll()` runs as a pre-request script.
@@ -559,7 +575,11 @@ async fn loop_example_runs_three_iterations_per_request() {
 
     // The second request logs the clientId and firstName of every iteration.
     assert_eq!(report.logs.len(), 6, "{:?}", report.logs);
-    assert!(report.logs.iter().any(|l| l.contains("Eduardo")), "{:?}", report.logs);
+    assert!(
+        report.logs.iter().any(|l| l.contains("Eduardo")),
+        "{:?}",
+        report.logs
+    );
 
     // Request 1 comes from the pre-request script, request 2 from the env file;
     // both walk the same three clients.
