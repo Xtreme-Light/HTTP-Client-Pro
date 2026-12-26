@@ -491,6 +491,9 @@ export function auditLayout(options: AuditOptions = {}): LayoutProblem[] {
     if (hit && !el.contains(hit)) {
       // 被菜单盖住是菜单的本职；被别的东西盖住就是问题
       if (scopeOf(hit) && scopeOf(hit) !== scopeOf(el)) continue;
+      // 分栏拖拽条是薄薄一条盖在滚动区边缘上：中心点落在条下的控件
+      // 滚一下或拖一下分栏就露出来，与钉住的条同理，不算死按钮
+      if (hit.closest('.splitpanes__splitter')) continue;
       problems.push({ kind: 'unreachable', message: `${atom.label} 的中心点被 ${describeElement(hit)} 挡住，点不到` });
     }
   }

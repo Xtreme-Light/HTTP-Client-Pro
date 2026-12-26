@@ -294,6 +294,38 @@ describe('规则自检：钉住的条', () => {
       bar.style.bottom = '0';
       await settleLayout();
       expect(formatLayoutProblems(auditLayout())).toMatch(/\[overlap\]/);
+
+      // 3) 恢复钉住后，用一条 splitpanes 拖拽条盖住第一行的删除按钮
+      //    （scrollTop 0 时必然可见）：拖拽条是滚动边界——滚一下或拖一下分栏
+      //    就露出来，unreachable 不该报。先验证盖板确实压在中心点上，
+      //    防止「什么都没盖住却通过」的空转断言。
+      content.style.position = '';
+      bar.style.position = '';
+      bar.style.left = '';
+      bar.style.right = '';
+      bar.style.bottom = '';
+      await settleLayout();
+      const firstDelete = content.querySelector<HTMLElement>('.icon-btn.danger')!;
+      const r = firstDelete.getBoundingClientRect();
+      const cx = Math.round(r.left + r.width / 2);
+      const cy = Math.round(r.top + r.height / 2);
+      const splitter = document.createElement('div');
+      splitter.className = 'splitpanes__splitter';
+      splitter.style.position = 'absolute';
+      splitter.style.left = `${r.left}px`;
+      splitter.style.width = `${r.width}px`;
+      splitter.style.top = `${Math.round(r.top + r.height / 2 - 4)}px`;
+      splitter.style.height = '8px';
+      content.appendChild(splitter);
+      await settleLayout();
+      expect(document.elementFromPoint(cx, cy)).toBe(splitter);
+      expect(formatLayoutProblems(auditLayout())).not.toMatch(/\[unreachable\].*删除变量 host/);
+
+      // 4) 换成普通不透明面板盖住同一个按钮：unreachable 必须照报
+      splitter.className = 'not-a-splitter';
+      await settleLayout();
+      expect(document.elementFromPoint(cx, cy)).toBe(splitter);
+      expect(formatLayoutProblems(auditLayout())).toMatch(/\[unreachable\].*删除变量 host/);
     } finally {
       unmountAll();
     }
