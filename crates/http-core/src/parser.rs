@@ -581,6 +581,7 @@ const TAG_NAMES: &[&str] = &[
     "no-cookie-jar",
     "no-auto-encoding",
     "no-log",
+    "insecure",
     "connection-timeout",
     "timeout",
     "name",
@@ -648,6 +649,7 @@ fn parse_doc_tags(text: &str) -> Vec<DocTag> {
             "no-cookie-jar" => DocTag::NoCookieJar,
             "no-auto-encoding" => DocTag::NoAutoEncoding,
             "no-log" => DocTag::NoLog,
+            "insecure" => DocTag::Insecure,
             "timeout" | "connection-timeout" => {
                 let millis = value.split_whitespace().next().unwrap_or("").parse::<u64>();
                 match millis {

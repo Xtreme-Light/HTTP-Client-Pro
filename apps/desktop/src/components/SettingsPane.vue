@@ -174,6 +174,10 @@ function bindingParts(binding: string): string[] {
 
 /* ---------------- 关于我们：版本 / 更新源 / 更新日志 ---------------- */
 
+const props = defineProps<{ /** 顶栏 / 此处的检查更新正在进行中（父组件持有状态） */ checkingUpdates?: boolean }>();
+
+const emit = defineEmits<{ (e: 'check-updates'): void }>();
+
 const appVersion = ref('');
 const changelog = ref<ChangelogEntry[]>([]);
 const changelogLoading = ref(false);
@@ -487,6 +491,20 @@ onMounted(loadAbout);
               <div class="about-app">
                 <div class="about-name">HTTP Client Pro</div>
                 <div class="about-version">版本 v{{ appVersion || '…' }}</div>
+                <button
+                  class="btn btn-sm about-check-btn"
+                  :disabled="props.checkingUpdates"
+                  aria-label="检查更新"
+                  @click="emit('check-updates')"
+                >
+                  <span
+                    v-if="props.checkingUpdates"
+                    class="spinner spinner-sm"
+                    role="status"
+                    aria-label="正在检查更新"
+                  ></span>
+                  {{ props.checkingUpdates ? '检查中…' : '检查更新' }}
+                </button>
               </div>
             </div>
 
@@ -848,6 +866,10 @@ onMounted(loadAbout);
   border-radius: var(--radius-md);
   background: var(--bg-panel);
   padding: var(--space-2) var(--space-3);
+}
+
+.about-check-btn {
+  margin-top: var(--space-2);
 }
 
 .about-name {

@@ -7,6 +7,7 @@
 - 解析 `.http` 文件，支持多个请求以 `###` 分隔
 - 全 HTTP method（GET/HEAD/POST/PUT/DELETE/CONNECT/PATCH/OPTIONS/TRACE）
 - 环境变量 `{{var}}` 替换（path / header / body）；右上角「环境变量」按钮里切换环境、增删改变量，改动即时生效并自动保存
+- 自签证书的测试环境：请求写 `# @insecure` 跳过证书校验，curl 的 `-k` 导入自动映射、「复制为 cURL」带 `-k`
 - 消息体文件引用 `< ./body.json` 与响应引用 `<> response.json`
 - Multipart `form-data` 自动拼装
 - 响应处理脚本 `> {% ... %}` 与前置脚本 `< {% ... %}`（QuickJS 沙箱执行，API 与 JetBrains HTTP Client 对齐：`client.test` / `client.global` / `client.global.headers` / `console.log`，桌面、CLI、Web、MCP 四端一致）

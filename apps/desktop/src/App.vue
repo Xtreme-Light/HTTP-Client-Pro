@@ -444,7 +444,11 @@ function onGlobalKeydown(e: KeyboardEvent) {
               <div class="pane-container" :class="editorPaneClass">
                 <EditorTabBar />
                 <div class="pane-body">
-                  <SettingsPane v-if="workspaceStore.isSettingsActive" />
+                  <SettingsPane
+                    v-if="workspaceStore.isSettingsActive"
+                    :checking-updates="checkingUpdate"
+                    @check-updates="checkForUpdates(true)"
+                  />
                   <EnvironmentPane v-else-if="workspaceStore.isEnvironmentActive" />
                   <EditorPane v-else />
                 </div>

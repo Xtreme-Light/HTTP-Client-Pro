@@ -14,6 +14,13 @@ describe('blockToCurl', () => {
     expect(blockToCurl(block)).toBe(`curl 'https://example.com/api'`);
   });
 
+  it('带 insecure 选项时输出 -k（GET / 非 GET 都带）', () => {
+    const get = blockFromSource('GET https://example.com/api\n');
+    expect(blockToCurl(get, { insecure: true })).toBe(`curl -k 'https://example.com/api'`);
+    const post = blockFromSource('POST https://example.com/api\n');
+    expect(blockToCurl(post, { insecure: true })).toBe(`curl -k -X POST 'https://example.com/api'`);
+  });
+
   it('非 GET 输出 -X', () => {
     const block = blockFromSource('POST https://example.com/api\n');
     expect(blockToCurl(block)).toBe(`curl -X POST 'https://example.com/api'`);

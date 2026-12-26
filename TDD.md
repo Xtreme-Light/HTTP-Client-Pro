@@ -300,6 +300,8 @@
 - [x] `# @no-cookie-jar` → `DocTag::NoCookieJar`
 - [x] `# @no-auto-encoding` → `DocTag::NoAutoEncoding`
 - [x] `# @no-log` → `DocTag::NoLog`
+- [x] `# @insecure` → `DocTag::Insecure`（curl 的 `-k`；`SendOptions::insecure_tls` →
+      `danger_accept_invalid_certs`，自签证书的测试环境用）
 - [x] `# @timeout 5000` → `DocTag::Timeout{millis:5000}`
 - [x] `# @connection-timeout 1000` → `DocTag::ConnectionTimeout{millis:1000}`
   （以上六项集中在 `doc_tags_are_harvested_from_hash_comments`）

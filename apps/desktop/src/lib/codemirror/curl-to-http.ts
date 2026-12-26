@@ -154,6 +154,8 @@ interface ParsedCurl {
   /** `@file` 形式的数据段（只有一个数据段时转成 `< file`） */
   dataFiles: string[];
   formParts: FormPart[];
+  /** `-k` / `--insecure`：跳过证书校验（暂不支持，输出提示注释） */
+  insecure?: boolean;
 }
 
 /**
@@ -241,6 +243,8 @@ function parseCurl(tokens: string[]): ParsedCurl {
       if (part) parsed.formParts.push(part);
     } else if (tok === '-I' || tok === '--head') {
       parsed.method ??= 'HEAD';
+    } else if (tok === '-k' || tok === '--insecure') {
+      parsed.insecure = true;
     } else if (OPTIONS_WITH_VALUE.has(tok)) {
       nextValue(); // 已知的其他带值选项 — 忽略其参数
     } else if (tok.startsWith('-')) {
@@ -297,6 +301,11 @@ export function curlToHttp(text: string): string {
   const hasBody = parsed.formParts.length > 0 || parsed.bodyParts.length > 0 || parsed.dataFiles.length > 0;
   const method = parsed.method ?? (hasBody ? 'POST' : 'GET');
   const lines: string[] = [comment, ''];
+  // `-k` / `--insecure` → `# @insecure` 标签：执行时跳过证书校验（spec 扩展）。
+  // 标签要贴着请求行，与示例文件里 `# @no-redirect` 的写法一致。
+  if (parsed.insecure) {
+    lines.push('# @insecure');
+  }
 
   if (parsed.formParts.length > 0) {
     // -F：multipart/form-data，boundary 由这里决定（curl 也是运行时生成的）

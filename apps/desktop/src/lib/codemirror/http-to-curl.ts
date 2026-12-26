@@ -14,6 +14,8 @@ import type { Block } from '../parse';
 export interface HttpToCurlOptions {
   /** 解析 `{{var}}` 环境变量；返回 undefined 表示未定义，保留原样 */
   resolveVar?: (name: string) => string | undefined;
+  /** 请求带 `# @insecure` 标签（跳过证书校验）：导出的 curl 带 `-k` */
+  insecure?: boolean;
 }
 
 /** bash 单引号转义：' → '\'' */
@@ -34,7 +36,9 @@ export function blockToCurl(
   const { resolveVar } = opts;
   const lines: string[] = [];
 
-  const head = block.method !== 'GET' ? `curl -X ${block.method}` : 'curl';
+  const head = ['curl', opts.insecure ? '-k' : null, block.method !== 'GET' ? `-X ${block.method}` : null]
+    .filter(Boolean)
+    .join(' ');
   lines.push(`${head} ${shellQuote(substituteVars(block.target, resolveVar))}`);
 
   for (const h of block.headers) {

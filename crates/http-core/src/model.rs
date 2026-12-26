@@ -93,6 +93,9 @@ pub enum DocTag {
     NoAutoEncoding,
     /// `@no-log` — suppress request/response logging.
     NoLog,
+    /// `@insecure` — skip TLS certificate verification (self-signed test
+    /// endpoints; curl's `-k`).
+    Insecure,
     /// `@timeout <millis>` — overall request timeout.
     Timeout { millis: u64 },
     /// `@connection-timeout <millis>` — connect-phase timeout.

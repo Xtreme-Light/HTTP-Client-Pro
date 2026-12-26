@@ -62,6 +62,9 @@ pub struct SendOptions {
     /// Participate in the dispatcher's shared cookie jar. `@no-cookie-jar`
     /// turns it off (cookies are neither sent nor stored).
     pub cookie_jar: bool,
+    /// Skip TLS certificate verification (`@insecure`, curl 的 `-k`).
+    /// For self-signed test endpoints only — never for untrusted networks.
+    pub insecure_tls: bool,
     /// Overall request timeout (`@timeout <millis>`).
     pub timeout: Option<Duration>,
     /// Connect-phase timeout (`@connection-timeout <millis>`).
@@ -77,6 +80,7 @@ impl Default for SendOptions {
         Self {
             follow_redirects: true,
             cookie_jar: true,
+            insecure_tls: false,
             timeout: None,
             connect_timeout: None,
             version: None,
@@ -93,6 +97,9 @@ impl SendOptions {
         }
         if req.has_tag(&DocTag::NoCookieJar) {
             opts.cookie_jar = false;
+        }
+        if req.has_tag(&DocTag::Insecure) {
+            opts.insecure_tls = true;
         }
         if let Some(ms) = req.timeout_millis() {
             opts.timeout = Some(Duration::from_millis(ms));
@@ -125,6 +132,7 @@ fn version_for(http_version: &str) -> Option<reqwest::Version> {
 struct ClientKey {
     follow_redirects: bool,
     cookie_jar: bool,
+    insecure_tls: bool,
     connect_timeout_ms: Option<u64>,
 }
 
@@ -181,6 +189,7 @@ impl Dispatcher {
         let key = ClientKey {
             follow_redirects: opts.follow_redirects,
             cookie_jar: opts.cookie_jar,
+            insecure_tls: opts.insecure_tls,
             connect_timeout_ms: opts.connect_timeout.map(|d| d.as_millis() as u64),
         };
         if let Ok(mut map) = self.clients.lock() {
@@ -198,6 +207,7 @@ impl Dispatcher {
             if let Some(ct) = opts.connect_timeout {
                 builder = builder.connect_timeout(ct);
             }
+            builder = builder.danger_accept_invalid_certs(opts.insecure_tls);
             let client = builder.build().map_err(map_reqwest_err)?;
             map.insert(key, client.clone());
             Ok(client)

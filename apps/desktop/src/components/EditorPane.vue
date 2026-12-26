@@ -202,7 +202,10 @@ async function copyAsCurl() {
   if (blockIndex === undefined) return;
   const block = requestStore.blocks[blockIndex];
   if (!block) return;
-  const curl = blockToCurl(block, { resolveVar: (name) => envStore.resolve(name) });
+  // 请求带 `# @insecure` 标签时，导出的 curl 保留 -k（语义不丢失）
+  const blockSource = requestStore.source.split('\n').slice(block.sourceStartLine, block.endLine);
+  const insecure = blockSource.some((l) => /^\s*#\s*@insecure\s*$/.test(l));
+  const curl = blockToCurl(block, { resolveVar: (name) => envStore.resolve(name), insecure });
   await copyWithFeedback(curl, '为 cURL');
 }
 

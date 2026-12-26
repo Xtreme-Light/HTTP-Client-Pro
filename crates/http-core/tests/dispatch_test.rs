@@ -429,6 +429,17 @@ fn send_options_from_tags_and_http2_version() {
 }
 
 #[test]
+fn send_options_insecure_tag_disables_certificate_verification() {
+    let req = first_req("# @insecure\nGET https://self-signed.test/api\n");
+    let opts = SendOptions::from_request(&req);
+    assert!(opts.insecure_tls);
+
+    // 默认（无 @insecure）：照常做证书校验
+    let defaults = SendOptions::from_request(&first_req("GET https://x.test/api\n"));
+    assert!(!defaults.insecure_tls);
+}
+
+#[test]
 fn send_options_map_the_http_version_of_the_request_line() {
     let version_of = |line: &str| SendOptions::from_request(&first_req(line)).version;
     // 回归：以前 `HTTP/1.0` 被静默当成 HTTP/1.1

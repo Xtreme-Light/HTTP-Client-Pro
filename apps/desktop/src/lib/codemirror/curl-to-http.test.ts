@@ -249,3 +249,19 @@ describe('curlToHttp — 文件请求体与表单上传', () => {
   });
 });
 
+
+describe('-k / --insecure', () => {
+  it('转成 @insecure 标签：贴着请求行，执行时跳过证书校验', () => {
+    const out = curlToHttp('curl -k -X POST "https://36.213.149.121:28088/api" -H "Content-Type: application/json" -d @body.json');
+    expect(out).toContain('# @insecure');
+    expect(out.indexOf('# @insecure')).toBeLessThan(out.indexOf('POST https://'));
+    // 文件引用本身照常转换
+    expect(out).toContain('< body.json');
+    expect(out).toContain('POST https://36.213.149.121:28088/api');
+  });
+
+  it('没有 -k 时不产生 @insecure', () => {
+    const out = curlToHttp('curl -X POST https://example.com/api -d @body.json');
+    expect(out).not.toContain('@insecure');
+  });
+});
