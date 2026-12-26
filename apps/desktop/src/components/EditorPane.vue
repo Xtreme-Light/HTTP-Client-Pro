@@ -163,6 +163,17 @@ function onContextMenu(e: MouseEvent) {
   void openCtxMenu({ kind: 'point', x: e.clientX, y: e.clientY }, idx);
 }
 
+/** 分享链接落地：滚动到目标请求行并选中它（App.vue 在开完分享标签页后派发） */
+function onShareGoto(e: Event) {
+  const line = (e as CustomEvent<{ line?: number }>).detail?.line;
+  if (!line || !view) return;
+  const l = view.state.doc.line(Math.min(Math.max(line, 1), view.state.doc.lines));
+  view.dispatch({
+    selection: { anchor: l.from },
+    effects: EditorView.scrollIntoView(l.from, { y: 'center' }),
+  });
+}
+
 async function copyToClipboard(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
@@ -343,6 +354,7 @@ onMounted(() => {
   window.addEventListener('shortcut:find', onShortcutEvent);
   window.addEventListener('shortcut:undo', onShortcutEvent);
   window.addEventListener('shortcut:redo', onShortcutEvent);
+  window.addEventListener('share:goto', onShareGoto);
 
   // 执行状态变化 → 重配置 run gutter 以刷新徽标
   // （microtask 延迟避免在 update 周期内 dispatch）
@@ -360,6 +372,7 @@ onUnmounted(() => {
   window.removeEventListener('shortcut:find', onShortcutEvent);
   window.removeEventListener('shortcut:undo', onShortcutEvent);
   window.removeEventListener('shortcut:redo', onShortcutEvent);
+  window.removeEventListener('share:goto', onShareGoto);
   unsubscribeRunStatus?.();
   view?.destroy();
   if (updateTimer) clearTimeout(updateTimer);

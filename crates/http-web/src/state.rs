@@ -55,6 +55,7 @@ pub struct ServerBuilder {
     dispatcher: Dispatcher,
     auth_token: Option<String>,
     base_dir: Option<PathBuf>,
+    static_dir: Option<PathBuf>,
 }
 
 impl Default for ServerBuilder {
@@ -69,6 +70,7 @@ impl ServerBuilder {
             dispatcher: Dispatcher::new(),
             auth_token: None,
             base_dir: None,
+            static_dir: None,
         }
     }
 
@@ -85,6 +87,15 @@ impl ServerBuilder {
         self
     }
 
+    /// Serve the Web UI (the built frontend `dist/`) from `dir` on the same
+    /// origin as the API: `/` and asset paths fall through to static files,
+    /// every API route keeps precedence. Unset (the default) = API-only
+    /// server (Swagger UI still available).
+    pub fn with_static_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.static_dir = Some(dir.into());
+        self
+    }
+
     /// Require `Authorization: Bearer <token>` on every route.
     pub fn with_token(mut self, token: String) -> Self {
         self.auth_token = Some(token);
@@ -98,7 +109,7 @@ impl ServerBuilder {
             base_dir: self.base_dir,
             globals: GlobalStore::new(),
         };
-        let app = router(state);
+        let app = router(state, self.static_dir.as_deref());
         Server { app }
     }
 }

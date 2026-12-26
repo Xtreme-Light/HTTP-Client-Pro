@@ -302,6 +302,10 @@
 - [x] `# @no-log` → `DocTag::NoLog`
 - [x] `# @insecure` → `DocTag::Insecure`（curl 的 `-k`；`SendOptions::insecure_tls` →
       `danger_accept_invalid_certs`，自签证书的测试环境用）
+- [x] Web 版请求分享 — 请求行「复制分享链接」把块源码 deflate+base64url 编码进链接 hash
+      （不经服务器，容器重启不丢），打开链接开「分享：请求名」标签页、光标定位到该请求
+      （`lib/share.ts` + `App.vue::openSharedRequest` + `EditorPane::share:goto`）；
+      http-web 支持 `HTTP_WEB_STATIC_DIR` 同源托管 Web UI（API 路由优先，`serves_the_web_ui_…`）
 - [x] `# @timeout 5000` → `DocTag::Timeout{millis:5000}`
 - [x] `# @connection-timeout 1000` → `DocTag::ConnectionTimeout{millis:1000}`
   （以上六项集中在 `doc_tags_are_harvested_from_hash_comments`）

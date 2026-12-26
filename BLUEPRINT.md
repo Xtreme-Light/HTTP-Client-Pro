@@ -110,6 +110,8 @@ HTTP Client Pro 是一个支持 HTTP Request in Editor 格式（`.http` / `.rest
 | Console 与二进制响应 | ✅ 已完成 | 二进制响应落盘 `.http-history/`，JetBrains 风格 Console 渲染 |
 | 环境切换器 + 环境变量编辑器 | ✅ 已完成 | 顶栏右上角「环境变量」按钮打开成一个标签页（`EnvironmentPane.vue`，和「设置」同一种工具页）：页签切换环境，新建 / 重命名 / 删除环境，添加 / 改名 / 改值 / 删除变量；改动即时生效并自动保存。原先没有入口的遗留组件 `EnvironmentEditor.vue` 已按界面规范重写并删除 |
 | Pinia stores | ✅ 已完成 | environment / request / requests / settings / workspace |
+| Docker 部署（Web 版） | ✅ 已完成 | `Dockerfile` 多阶段构建（前端 dist + http-web），API 与 Web UI 同源一个容器；`docker-compose.yml`；CI 在 tag 推送时推送 `ghcr.io/xtreme-light/http-client-pro:<版本>` |
+| 请求分享（Web 版） | ✅ 已完成 | 请求行「复制分享链接」：请求块源码 deflate+base64url 编码进链接 hash（不经服务器，容器重启不丢）；打开链接自动开标签页、定位到那条请求 |
 | 平台适配 `lib/backend/` | ✅ 已完成 | `detectAdapter()`：Tauri IPC ↔ HTTP REST（`VITE_BACKEND_URL`） |
 | 桌面端 Tauri IPC 打通 | ✅ 已完成 | TauriAdapter + fs 命令 |
 | 请求面板表单（双向同步） | ✅ 已完成 | RequestPanel.vue 编辑回写编辑器 |
@@ -247,25 +249,24 @@ HTTP Client Pro 是一个支持 HTTP Request in Editor 格式（`.http` / `.rest
 
 ### 高优先级（交付与体验缺口）
 
-1. **Docker 镜像** — `Dockerfile` 已修复但未完整构建验证；需在能拉取基础镜像的机器上 `docker build` 验证，并加 CI Docker job
-2. **npm 包分发** — `packages/cli` + `packages/mcp-server`
-3. **i18n 中/英** — `vue-i18n`
-4. **响应 diff** — `<> ref` 历史对比
-5. **配置加密** — `config.rs` + `configCrypto.ts`
+1. **npm 包分发** — `packages/cli` + `packages/mcp-server`
+2. **i18n 中/英** — `vue-i18n`
+3. **响应 diff** — `<> ref` 历史对比
+4. **配置加密** — `config.rs` + `configCrypto.ts`
 
 ### 中优先级（用户体验增强）
 
-6. **ECharts 耗时图表** — 响应耗时直方图
-7. **vue-virtual-scroller** — 大响应体浏览
-8. **Tailwind CSS + shadcn-vue** — 当前 scoped CSS + 设计令牌 + 共享控件类够用，且有静态规则约束
-9. **oxlint + husky** — 前端 Lint 链
+5. **ECharts 耗时图表** — 响应耗时直方图
+6. **vue-virtual-scroller** — 大响应体浏览
+7. **Tailwind CSS + shadcn-vue** — 当前 scoped CSS + 设计令牌 + 共享控件类够用，且有静态规则约束
+8. **oxlint + husky** — 前端 Lint 链
 
 ### 低优先级（打磨）
 
-10. **性能基准** — 大 `.http` 文件、大响应体
-11. **文件监听** — 磁盘文件被外部修改后不会自动刷新（`notify` 未集成）
-12. **curl 导入的边角** — 已支持 `-F` / `-d @file`；`--data-urlencode` 等少数选项仍未转换
-14. **弱色文字的对比度** — `--fg-muted` 在 dracula / solarized-light / nord / one-dark-pro 四套主题下不到 4.5:1；
+9. **性能基准** — 大 `.http` 文件、大响应体
+10. **文件监听** — 磁盘文件被外部修改后不会自动刷新（`notify` 未集成）
+11. **curl 导入的边角** — 已支持 `-F` / `-d @file`；`--data-urlencode` 等少数选项仍未转换
+12. **弱色文字的对比度** — `--fg-muted` 在 dracula / solarized-light / nord / one-dark-pro 四套主题下不到 4.5:1；
     界面审查规则目前查不了对比度（机器规则只量结构与行为）
 
 ---

@@ -35,15 +35,23 @@ use std::convert::Infallible;
 
 /// Build the production axum router. The state is cloned cheaply into
 /// each request handler.
-pub fn router(state: AppState) -> Router {
-    Router::new()
+///
+/// `static_dir`（可选）— 同源托管 Web UI（构建产物 `dist/`）：API 路由保持
+/// 优先，其余 GET 落到静态文件（SPA 用 hash 路由，只有 `/` 一个入口，
+/// 未知路径返回 404）。`None` = 纯 API 服务（行为与旧版一致）。
+pub fn router(state: AppState, static_dir: Option<&std::path::Path>) -> Router {
+    let api = Router::new()
         .route("/healthz", get(healthz))
         .route("/execute", post(execute).get(execute_via_sse))
         .route("/sse/execute", get(execute_via_sse))
         .route("/openapi.json", get(openapi_json))
         .route("/docs/", get(swagger_ui))
         .route("/docs/{path}", get(swagger_ui))
-        .with_state(state)
+        .with_state(state);
+    match static_dir {
+        Some(dir) => api.fallback_service(tower_http::services::ServeDir::new(dir)),
+        None => api,
+    }
 }
 
 /// `GET /healthz` — liveness probe. Does NOT require authentication so

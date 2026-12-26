@@ -467,3 +467,51 @@ async fn cookies_are_shared_by_the_requests_of_one_server() {
     assert_eq!(status, 200, "{json}");
     me.assert_hits(1);
 }
+
+// --- 同源托管 Web UI：HTTP_WEB_STATIC_DIR（Docker 全量部署） ---
+
+#[tokio::test]
+async fn serves_the_web_ui_from_the_static_dir_with_api_routes_taking_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("index.html"), "<!doctype html><title>ui</title>").unwrap();
+    std::fs::create_dir(dir.path().join("assets")).unwrap();
+    std::fs::write(dir.path().join("assets/app.js"), "console.log(1)").unwrap();
+
+    let server = Server::builder().with_static_dir(dir.path()).build();
+    let addr = server.bind_ephemeral().await.unwrap();
+    let base = format!("http://{addr}");
+
+    // `/` → index.html
+    let index = reqwest::get(format!("{base}/")).await.unwrap();
+    assert!(index.status().is_success());
+    assert_eq!(
+        index.headers().get("content-type").unwrap().to_str().unwrap(),
+        "text/html"
+    );
+    assert_eq!(index.text().await.unwrap(), "<!doctype html><title>ui</title>");
+
+    // 资产文件按路径服务
+    let js = reqwest::get(format!("{base}/assets/app.js")).await.unwrap();
+    assert!(js.status().is_success());
+    assert_eq!(js.text().await.unwrap(), "console.log(1)");
+
+    // 未知路径 404（SPA 用 hash 路由，只有 `/` 一个入口）
+    assert_eq!(reqwest::get(format!("{base}/nope")).await.unwrap().status(), 404);
+
+    // API 路由优先于静态目录
+    let openapi = reqwest::get(format!("{base}/openapi.json")).await.unwrap();
+    assert!(openapi.status().is_success());
+    assert!(openapi.text().await.unwrap().contains("openapi"));
+
+    // 健康检查不受影响
+    assert!(reqwest::get(format!("{base}/healthz")).await.unwrap().status().is_success());
+}
+
+#[tokio::test]
+async fn without_a_static_dir_the_server_stays_api_only() {
+    let server = Server::builder().build();
+    let addr = server.bind_ephemeral().await.unwrap();
+    // 根路径不再落静态文件：没有配置时纯 API 服务保持旧行为
+    let res = reqwest::get(format!("http://{addr}/")).await.unwrap();
+    assert_eq!(res.status(), 404);
+}

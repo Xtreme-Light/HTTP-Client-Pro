@@ -2,9 +2,11 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { nextTick } from 'vue';
 import { createPinia, setActivePinia } from 'pinia';
 import { flushPromises, mount } from '@vue/test-utils';
+import { settle } from '../test/mount';
 import RequestPanel from './RequestPanel.vue';
 import { useRequestsStore, type StartRunMeta } from '../stores/requests';
 import { buttonByText, keydown } from '../test/dom';
+import { stubClipboard } from '../test/clipboard';
 import { clickDialogButton, currentModal, mountDialogHost, unmountDialogHost } from '../test/dialogs';
 import { currentDialog } from '../composables/useDialogs';
 
@@ -266,6 +268,60 @@ describe('RequestPanel — 交互', () => {
 
     expect(store.entries).toHaveLength(2);
     expect(currentDialog.value).toBeNull();
+    wrapper.unmount();
+  });
+});
+
+describe('分享链接（浏览器版专属）', () => {
+  const meta: StartRunMeta = {
+    identityKey: '/ws/a.http::登录',
+    name: '登录',
+    method: 'POST',
+    target: 'https://api.example.com/login',
+    filePath: '/ws/a.http',
+    source: '# @insecure\n### 登录\nPOST https://api.example.com/login\n',
+  };
+
+  it('行上有分享按钮：点击复制带 #s= 与请求名的链接，并给出提示', async () => {
+    const clipboard = stubClipboard();
+    const store = useRequestsStore();
+    store.startRun(meta);
+    const wrapper = mount(RequestPanel);
+
+    const button = wrapper.find('[aria-label="复制分享链接"]');
+    expect(button.exists()).toBe(true);
+    await button.trigger('click');
+    // 压缩管线里除了微任务还有宏任务，flushPromises 不够
+    await settle();
+
+    expect(clipboard.writeText).toHaveBeenCalledTimes(1);
+    const url = clipboard.writeText.mock.calls[0][0] as string;
+    expect(url).toContain('#s=');
+    expect(url).toContain(`n=${encodeURIComponent('登录')}`);
+    expect(store.notice).toContain('分享链接已复制');
+    wrapper.unmount();
+  });
+
+  it('源码为空的记录：分享失败要给出说人话的提示', async () => {
+    stubClipboard();
+    const store = useRequestsStore();
+    store.startRun({ ...meta, source: '   ' });
+    const wrapper = mount(RequestPanel);
+
+    await wrapper.find('[aria-label="复制分享链接"]').trigger('click');
+    await settle();
+    expect(store.notice).toContain('分享失败');
+    expect(store.notice).toContain('还没有内容');
+    wrapper.unmount();
+  });
+
+  it('桌面版（有 Tauri 壳）不显示分享按钮', async () => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    const store = useRequestsStore();
+    store.startRun(meta);
+    const wrapper = mount(RequestPanel);
+    expect(wrapper.find('[aria-label="复制分享链接"]').exists()).toBe(false);
+    vi.unstubAllGlobals();
     wrapper.unmount();
   });
 });

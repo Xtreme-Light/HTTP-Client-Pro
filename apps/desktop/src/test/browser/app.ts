@@ -6,6 +6,7 @@ import type { BrowserPage } from 'vitest/browser';
 import type { VueWrapper } from '@vue/test-utils';
 import App from '../../App.vue';
 import { useEnvironmentStore } from '../../stores/environment';
+import { useRequestStore } from '../../stores/request';
 import { useRequestsStore } from '../../stores/requests';
 import { useSettingsStore } from '../../stores/settings';
 import { useWorkspaceStore } from '../../stores/workspace';
@@ -33,6 +34,8 @@ export interface AppHandle {
   settings: ReturnType<typeof useSettingsStore>;
   workspace: ReturnType<typeof useWorkspaceStore>;
   requests: ReturnType<typeof useRequestsStore>;
+  /** 块级 store：当前源码解析出的请求块与选中块（分享落地测试用） */
+  request: ReturnType<typeof useRequestStore>;
   environment: ReturnType<typeof useEnvironmentStore>;
   /** 挂载期间的 console / Vue / 资源加载输出（逐条文字） */
   output: () => string[];
@@ -73,6 +76,7 @@ export async function mountApp(page: BrowserPage, options: MountOptions = {}): P
     settings,
     workspace: useWorkspaceStore(pinia),
     requests: useRequestsStore(pinia),
+    request: useRequestStore(pinia),
     environment: useEnvironmentStore(pinia),
     output: () => capture.records.map((r) => `${r.level}：${r.text}`),
     capture,

@@ -9,11 +9,43 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useRequestsStore, type RequestEntry, type RunRecord } from '../stores/requests';
 import { setParallelConfirmHandler, useRunCurrent } from '../composables/useRunCurrent';
-import { showConfirm } from '../composables/useDialogs';
+import { showConfirm, showPrompt } from '../composables/useDialogs';
+import { isTauri } from '../lib/updates';
+import { buildShareHash } from '../lib/share';
 import BaseModal from './BaseModal.vue';
 
 const requestsStore = useRequestsStore();
 const { rerun } = useRunCurrent();
+
+/** 分享入口只在浏览器版出现：桌面版没有可分享的部署地址 */
+const showShare = !isTauri();
+
+/**
+ * 复制这条请求的分享链接：链接里携带着请求块源码（hash 段，不经服务器），
+ * 同事打开后直接落地到这条请求。
+ * http 部署（非安全上下文）没有剪贴板 API——把链接放进输入框供手动复制。
+ */
+async function onShare(entry: RequestEntry) {
+  try {
+    // 分享的是请求块源码 — 挂在最近一次运行的记录上（发起时拍下的快照）
+    const source = entry.runs[0]?.source ?? '';
+    const hash = await buildShareHash(source, entry.name);
+    const url = `${window.location.origin}${window.location.pathname}${window.location.search}${hash}`;
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(url);
+      requestsStore.setNotice('分享链接已复制到剪贴板，发给同事即可直接定位到这条请求。');
+    } else {
+      await showPrompt('分享链接（全选复制后发给同事）：', {
+        title: '分享请求',
+        defaultValue: url,
+        inputLabel: '链接',
+        confirmText: '完成',
+      });
+    }
+  } catch (e) {
+    requestsStore.setNotice(`分享失败：${e instanceof Error ? e.message : String(e)}`);
+  }
+}
 
 const entries = computed(() => requestsStore.entries);
 const selectedId = computed(() => requestsStore.selectedRequestId);
@@ -263,6 +295,18 @@ async function onClear() {
         <div v-if="selectedId === entry.requestId" class="action-bar">
           <button class="icon-btn filled" title="执行该请求" aria-label="执行该请求" @click.stop="onRerun(entry)">
             <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M5.5 3 12.5 8l-7 5z" /></svg>
+          </button>
+          <button
+            v-if="showShare"
+            class="icon-btn bordered"
+            title="复制分享链接（打开后直接定位到这条请求）"
+            aria-label="复制分享链接"
+            @click.stop="onShare(entry)"
+          >
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+              <path d="M6.6 9.4a2.8 2.8 0 0 1 0-4l1.9-1.9a2.8 2.8 0 0 1 4 4l-1.2 1.2" />
+              <path d="M9.4 6.6a2.8 2.8 0 0 1 0 4l-1.9 1.9a2.8 2.8 0 0 1-4-4l1.2-1.2" />
+            </svg>
           </button>
           <button class="icon-btn bordered" title="查看请求信息" aria-label="查看请求信息" @click.stop="debugTarget = entry; historyOpenId = null">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true">

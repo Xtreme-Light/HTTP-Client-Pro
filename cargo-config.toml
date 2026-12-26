@@ -1,0 +1,9 @@
+# Docker 构建期的 crates.io 镜像（与宿主机 ~/.cargo/config.toml 保持一致）
+[source.crates-io]
+replace-with = 'ustc-sparse'
+
+[source.ustc-sparse]
+registry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"
+
+[net]
+git-fetch-with-cli = true

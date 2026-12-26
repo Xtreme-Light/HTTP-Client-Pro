@@ -37,6 +37,7 @@ import {
   type Scenario,
 } from './test/browser/scenarios';
 import { settle, unmountAll } from './test/mount';
+import { buildShareHash } from './lib/share';
 
 /* ---------------- 挂整个 App 需要的 mock ----------------
  * 浏览器模式下 vi.mock 必须写在测试文件里：放在单独的 setup 模块里，
@@ -341,5 +342,48 @@ describe('例外清单', () => {
       staleUiExceptions(),
       '这些例外已经挡不住任何问题，问题应该修好了：把它们从 src/test/ui-allowlist.ts（或元素上）删掉',
     ).toEqual([]);
+  });
+});
+
+describe('请求分享（Web 版）', () => {
+  const SOURCE = [
+    '# @insecure',
+    '### 登录',
+    'POST https://api.example.com/login',
+    'Content-Type: application/json',
+    '',
+    '{"user": "a"}',
+  ].join('\n');
+
+  it('分享链接落地：开标签页、选中请求块，console 安静', async () => {
+    window.location.hash = await buildShareHash(SOURCE, '登录');
+    const app = await mountApp(page, { width: 1200, height: 800 });
+    try {
+      await settle();
+      // 标签页按内容派生路径，名字带上请求名
+      expect(app.workspace.activeTabPath).toContain('shared-');
+      expect(app.workspace.getTab(app.workspace.activeTabPath ?? '')?.name).toBe('分享：登录');
+      expect(app.workspace.getTab(app.workspace.activeTabPath ?? '')?.content).toBe(SOURCE);
+      // 光标落在「登录」请求行上：手动选块会被光标清理（EditorPane 的约定是
+      // currentBlock 跟随光标），当前块索引指向它
+      expect(app.request.currentBlockIndex).toBe(0);
+      expect(app.output()).toEqual([]);
+    } finally {
+      window.location.hash = '';
+      unmountAll();
+    }
+  });
+
+  it('损坏的分享链接：弹出说人话的提示，不白屏', async () => {
+    window.location.hash = '#s=z!!!broken';
+    const app = await mountApp(page);
+    try {
+      await settle();
+      expect(document.querySelector('.modal-title')?.textContent).toContain('分享链接无效');
+      expect(document.querySelector('.modal-text')?.textContent).toContain('无法解析');
+    } finally {
+      window.location.hash = '';
+      unmountAll();
+    }
   });
 });

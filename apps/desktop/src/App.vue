@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { Splitpanes, Pane } from 'splitpanes';
 import 'splitpanes/dist/splitpanes.css';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
@@ -31,6 +31,7 @@ import TitleBar from './components/TitleBar.vue';
 import UpdateDialog from './components/UpdateDialog.vue';
 import AppDialogs from './components/AppDialogs.vue';
 import { showAlert, showPrompt } from './composables/useDialogs';
+import { parseShareHash, type SharePayload } from './lib/share';
 import { requireFs, saveWithFeedback } from './composables/useFileSystem';
 
 const requestStore = useRequestStore();
@@ -72,7 +73,47 @@ onMounted(async () => {
   } else if (!restored && workspaceStore.tabs.length === 0) {
     requestStore.setSource('');
   }
+
+  // 分享链接落地：#s=… 携带的请求源开成标签页并定位到那条请求（在会话恢复之后）
+  await openSharedRequest();
 });
+
+/* ================= 请求分享（Web 版） ================= */
+
+/** 由内容派生的稳定标签页路径：同一条分享重开时复用同一个标签页 */
+function sharedTabPath(source: string): string {
+  let h = 5381;
+  for (let i = 0; i < source.length; i++) h = ((h << 5) + h + source.charCodeAt(i)) | 0;
+  return `shared-${(h >>> 0).toString(36)}.http`;
+}
+
+/** 解析 `#s=…` 分享链接：开标签页、选中请求块并把编辑器滚过去 */
+async function openSharedRequest() {
+  let payload: SharePayload | null;
+  try {
+    payload = await parseShareHash(window.location.hash);
+  } catch (e) {
+    void showAlert(`分享链接无法解析：${messageOf(e)} 请让分享的人重新复制一次完整链接。`, {
+      title: '分享链接无效',
+    });
+    return;
+  }
+  if (!payload) return;
+
+  const first = payload.source.split('\n').find((l) => l.startsWith('### '));
+  const tabName = `分享：${payload.requestName ?? first?.replace(/^###\s*/, '').trim() ?? '请求'}`;
+  await workspaceStore.openFile(sharedTabPath(payload.source), tabName, payload.source);
+
+  const blocks = requestStore.blocks;
+  const idx = payload.requestName ? blocks.findIndex((b) => b.name === payload.requestName) : 0;
+  const target = idx >= 0 ? idx : 0;
+  requestStore.selectBlock(target);
+  const block = blocks[target];
+  if (block) {
+    await nextTick();
+    window.dispatchEvent(new CustomEvent('share:goto', { detail: { line: block.startLine + 1 } }));
+  }
+}
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onGlobalKeydown);

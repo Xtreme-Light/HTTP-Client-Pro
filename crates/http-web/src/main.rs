@@ -35,6 +35,12 @@ async fn main() -> ExitCode {
             builder = builder.with_base_dir(dir);
         }
     }
+    if let Ok(dir) = std::env::var("HTTP_WEB_STATIC_DIR") {
+        if !dir.is_empty() {
+            tracing::info!("serving the web ui from {dir}");
+            builder = builder.with_static_dir(dir);
+        }
+    }
     let server: Server = builder.build();
     match server.serve_addr(&addr).await {
         Ok(()) => ExitCode::SUCCESS,

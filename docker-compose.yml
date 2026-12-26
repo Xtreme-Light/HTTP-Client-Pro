@@ -1,0 +1,17 @@
+# 多人部署：API + Web UI 同源一个容器。
+#   docker compose up -d          → http://<host>:8080
+# 用户在浏览器里写请求、执行、互相分享链接（分享内容在链接 hash 里，不经服务器）。
+services:
+  http-client-pro:
+    build: .
+    image: http-client-pro-web:latest
+    ports:
+      - "8080:8080"
+    # restart: unless-stopped
+    environment:
+      # 给所有 API 请求加 Bearer 校验（不设 = 不鉴权，仅限内网）
+      # HTTP_WEB_TOKEN: change-me
+      # `< file` / `> file.js` / `>>` / `<>` 相对路径的基准目录
+      # HTTP_WEB_BASE_DIR: /data
+      # volumes:
+      #   - ./data:/data

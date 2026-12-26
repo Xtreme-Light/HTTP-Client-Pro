@@ -8,6 +8,7 @@
 - 全 HTTP method（GET/HEAD/POST/PUT/DELETE/CONNECT/PATCH/OPTIONS/TRACE）
 - 环境变量 `{{var}}` 替换（path / header / body）；右上角「环境变量」按钮里切换环境、增删改变量，改动即时生效并自动保存
 - 自签证书的测试环境：请求写 `# @insecure` 跳过证书校验，curl 的 `-k` 导入自动映射、「复制为 cURL」带 `-k`
+- 请求分享（Web 版）：请求行上的「复制分享链接」把请求块源码压缩编码进链接 hash（不经服务器），同事打开直接落地到那条请求
 - 消息体文件引用 `< ./body.json` 与响应引用 `<> response.json`
 - Multipart `form-data` 自动拼装
 - 响应处理脚本 `> {% ... %}` 与前置脚本 `< {% ... %}`（QuickJS 沙箱执行，API 与 JetBrains HTTP Client 对齐：`client.test` / `client.global` / `client.global.headers` / `console.log`，桌面、CLI、Web、MCP 四端一致）
@@ -114,7 +115,25 @@ JetBrains 风格 Console 输出、8 套主题、应用内更新。
 - Node.js 20+ 与 pnpm（`npm install -g pnpm`）
 - Tauri 2 系统依赖（Linux: `webkit2gtk-4.1`, `libgtk-3-dev`, `librsvg2-dev` 等）
 
-### 开发模式
+### Docker 部署（Web 版，多人使用）
+
+```bash
+docker compose up -d --build     # 或：docker build -t http-client-pro-web .
+# 打开 http://<host>:8080 — Web UI 与 API 同源
+```
+
+- 环境变量：`HTTP_WEB_TOKEN`（API 鉴权，静态页面不鉴权）、`HTTP_WEB_BASE_DIR`（`< file` 等相对路径基准）、
+  `HTTP_WEB_STATIC_DIR`（Web UI 静态目录，镜像内默认 `/app/public`）
+- CI 在 tag 推送时构建并推送镜像：`ghcr.io/xtreme-light/http-client-pro:<版本>`（另有 `latest`）
+
+### 请求分享
+
+多人共用一个部署时，请求行上点「复制分享链接」：链接的 hash 段里携带着该请求块的源码
+（deflate + base64url，**不经过服务器**——源码里的 token 不会落到服务端日志）。同事打开链接：
+应用加载后自动开一个「分享：请求名」标签页，光标定位到那条请求，可以直接执行或改完再执行。
+同一链接重开复用同一个标签页；链接损坏会明确报错。
+
+## 开发模式
 
 ```bash
 cd apps/desktop
